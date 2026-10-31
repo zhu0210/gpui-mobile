@@ -77,15 +77,11 @@ impl PlatformKeyboardLayout for IosKeyboardLayout {
 }
 
 impl Platform for IosPlatform {
-    fn platform_info(&self) -> PlatformInfo {
-        PlatformInfo {
-            os: OperatingSystem::Ios,
-            target: PlatformTarget::Native,
+    fn platform_info(&self) -> gpui::PlatformInfo {
+        gpui::PlatformInfo {
+            os: gpui::OperatingSystem::Ios,
+            target: gpui::PlatformTarget::Native,
         }
-    }
-
-    fn on_displays_changed(&self, _: Box<dyn FnMut() + 'static>) {
-        // No-op on iOS
     }
 
     fn background_executor(&self) -> BackgroundExecutor {
