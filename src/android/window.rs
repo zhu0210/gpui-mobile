@@ -1136,44 +1136,21 @@ impl AndroidWindow {
         state.safe_area_insets = insets;
     }
 
-    /// Update the safe area from the content rect and the system-bar insets.
+    /// Move the soft keyboard out of the bottom safe-area inset.
     ///
-    /// With edge-to-edge enforced (target SDK 35+ on Android 15+) the content rect of
-    /// a NativeActivity spans the whole window and says nothing about the system
-    /// bars, so each edge takes the larger of the two sources. `system_bars` is
-    /// `(left, top, right, bottom)` in physical pixels, `None` when unknown.
-    /// Fires the safe-area callback when the result changes.
-    pub fn update_safe_area(
-        &self,
-        content_rect: (i32, i32, i32, i32),
-        system_bars: Option<(i32, i32, i32, i32)>,
-    ) {
-        let (insets, logical, changed) = {
+    /// `ime_bottom` and `bars_bottom` are physical pixels from the window's
+    /// insets. The keyboard height (logical pixels, including the system bars
+    /// it covers, as on iOS) goes to [`crate::set_keyboard_height`].
+    pub fn set_keyboard_inset(&self, ime_bottom: i32, bars_bottom: i32) {
+        let scale = {
             let mut state = self.state.lock();
-            let insets = merge_safe_area(state.width, state.height, content_rect, system_bars);
-            let changed = insets != state.safe_area_insets;
-            state.safe_area_insets = insets;
-            (insets, insets.to_logical(state.scale_factor), changed)
-        };
-        if !changed {
-            return;
-        }
-        log::info!(
-            "safe_area_insets updated: top={:.0} bottom={:.0} left={:.0} right={:.0} (physical px)",
-            insets.top,
-            insets.bottom,
-            insets.left,
-            insets.right,
-        );
-        // Fire the callback outside the lock: it calls back into GPUI.
-        let cb = self.state.lock().safe_area_callback.take();
-        if let Some(mut cb) = cb {
-            cb(logical);
-            let mut state = self.state.lock();
-            if state.safe_area_callback.is_none() {
-                state.safe_area_callback = Some(cb);
+            if ime_bottom > 0 {
+                log::info!("keyboard inset: {ime_bottom}, bottom safe area now {bars_bottom} (physical px)");
+                state.safe_area_insets.bottom = bars_bottom as f32;
             }
-        }
+            state.scale_factor
+        };
+        crate::set_keyboard_height(ime_bottom.max(0) as f32 / scale);
     }
 
     // ── state queries ─────────────────────────────────────────────────────────

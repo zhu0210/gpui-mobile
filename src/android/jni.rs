@@ -1022,7 +1022,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                         // Trigger GPUI resize so layout adapts to new dimensions.
                         existing.handle_resize();
 
-                        refresh_safe_area(app, &existing);
+                        refresh_safe_area(&existing, app);
 
                         INIT_WINDOW_DONE.store(true, Ordering::Relaxed);
                     } else {
@@ -1034,7 +1034,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                                     scale_factor
                                 );
 
-                                refresh_safe_area(app, &win);
+                                refresh_safe_area(&win, app);
                             }
                             Err(e) => {
                                 log::error!("failed to open window: {e:#}");
@@ -1053,7 +1053,7 @@ pub fn run_event_loop(app: &AndroidApp) {
             if let Some(platform) = PLATFORM.get() {
                 if let Some(win) = platform.primary_window() {
                     win.handle_resize();
-                    refresh_safe_area(app, &win);
+                    refresh_safe_area(&win, app);
                 }
             }
         }
@@ -1169,61 +1169,80 @@ pub fn run_event_loop(app: &AndroidApp) {
     log::info!("run_event_loop: exiting main loop");
 }
 
-/// System-bar and display-cutout insets of the Activity window, in physical
-/// pixels as `(left, top, right, bottom)`. `None` when the decor view has no
-/// root insets yet or a JNI call fails.
-fn query_system_bar_insets() -> Option<(i32, i32, i32, i32)> {
-    with_env(|env| {
-        let activity_obj = activity(env)?;
-        macro_rules! object {
-            ($target:expr, $name:literal, $sig:literal) => {{
-                let value = env
-                    .call_method($target, jni::jni_str!($name), jni::jni_sig!($sig), &[])
-                    .and_then(|v| v.l())
-                    .map_err(|e| {
-                        env.exception_clear();
-                        e.to_string()
-                    })?;
-                if value.is_null() {
-                    return Err(concat!($name, " returned null").into());
-                }
-                value
-            }};
-        }
-        let window = object!(&activity_obj, "getWindow", "()Landroid/view/Window;");
-        let decor = object!(&window, "getDecorView", "()Landroid/view/View;");
-        let insets = object!(
-            &decor,
-            "getRootWindowInsets",
-            "()Landroid/view/WindowInsets;"
-        );
-        macro_rules! edge {
-            ($name:literal) => {
-                env.call_method(&insets, jni::jni_str!($name), jni::jni_sig!("()I"), &[])
-                    .and_then(|v| v.i())
-                    .map_err(|e| {
-                        env.exception_clear();
-                        e.to_string()
-                    })?
-            };
-        }
-        Ok((
-            edge!("getSystemWindowInsetLeft"),
-            edge!("getSystemWindowInsetTop"),
-            edge!("getSystemWindowInsetRight"),
-            edge!("getSystemWindowInsetBottom"),
-        ))
-    })
-    .ok()
+/// Update the window's safe area and the keyboard height.
+///
+/// With `adjustResize` the content rect also excludes the soft keyboard. iOS
+/// reports the keyboard apart from the safe area, so do the same here: the
+/// keyboard goes to [`crate::set_keyboard_height`] and the bottom inset keeps
+/// only the system bars.
+fn refresh_safe_area(win: &super::window::AndroidWindow, app: &AndroidApp) {
+    let cr = app.content_rect();
+    win.update_safe_area_from_content_rect(cr.left, cr.top, cr.right, cr.bottom);
+    match bottom_insets() {
+        Ok((ime, bars)) => win.set_keyboard_inset(ime, bars),
+        Err(e) => log::debug!("refresh_safe_area: no window insets ({e})"),
+    }
 }
 
-/// Recompute the window's safe area from the content rect and the system bars.
-fn refresh_safe_area(app: &AndroidApp, win: &super::window::AndroidWindow) {
-    let cr = app.content_rect();
-    win.update_safe_area(
-        (cr.left, cr.top, cr.right, cr.bottom),
-        query_system_bar_insets(),
-    );
+/// `(ime, system bars and cutout)` bottom insets in physical pixels, from
+/// `getRootWindowInsets()` (API 30+).
+fn bottom_insets() -> Result<(i32, i32), String> {
+    // `WindowInsets.Type` constants: systemBars() = 7, ime() = 8, displayCutout() = 128.
+    const SYSTEM_BARS: i32 = 7;
+    const IME: i32 = 8;
+    const DISPLAY_CUTOUT: i32 = 128;
+    with_env(|env| {
+        let result = (|| {
+            let activity_obj = activity(env)?;
+            let window = env
+                .call_method(
+                    &activity_obj,
+                    jni::jni_str!("getWindow"),
+                    jni::jni_sig!("()Landroid/view/Window;"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .e()?;
+            let decor = env
+                .call_method(
+                    &window,
+                    jni::jni_str!("getDecorView"),
+                    jni::jni_sig!("()Landroid/view/View;"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .e()?;
+            let insets = env
+                .call_method(
+                    &decor,
+                    jni::jni_str!("getRootWindowInsets"),
+                    jni::jni_sig!("()Landroid/view/WindowInsets;"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .e()?;
+            if insets.is_null() {
+                return Err("view not attached".into());
+            }
+            let mut bottom = |types: i32| -> Result<i32, String> {
+                let i = env
+                    .call_method(
+                        &insets,
+                        jni::jni_str!("getInsets"),
+                        jni::jni_sig!("(I)Landroid/graphics/Insets;"),
+                        &[JValue::Int(types)],
+                    )
+                    .and_then(|v| v.l())
+                    .e()?;
+                env.get_field(&i, jni::jni_str!("bottom"), jni::jni_sig!("I"))
+                    .and_then(|v| v.i())
+                    .e()
+            };
+            Ok((bottom(IME)?, bottom(SYSTEM_BARS | DISPLAY_CUTOUT)?))
+        })();
+        env.exception_clear();
+        result
+    })
 }
 
 /// Pause all platform views when the app goes to background.
