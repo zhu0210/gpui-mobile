@@ -75,7 +75,6 @@ impl IosPlatformView {
     /// Create the native UIView via Objective-C runtime.
     ///
     /// Dispatches to type-specific creation for known view types:
-    /// - "video_player": Creates UIView with AVPlayerLayer (requires player_id in params)
     /// - "webview": Creates WKWebView (uses url/html from params)
     /// - "camera_preview": Creates UIView with AVCaptureVideoPreviewLayer (requires session_id in params)
     /// - Default: Creates a generic UIView container
@@ -91,9 +90,8 @@ impl IosPlatformView {
             let frame = ObjcCGRect::from(*bounds);
             let none = std::ptr::null_mut();
 
-            let (view, content_layer) = match view_type {
-                "video_player" => Self::create_video_player_view(frame, params)?,
-                "webview" => (Self::create_webview_view(frame, params)?, none),
+            let view: *mut AnyObject = match view_type {
+                "webview" => Self::create_webview_view(frame, params)?,
                 "camera_preview" => Self::create_camera_preview_view(frame, params)?,
                 _ => (Self::create_generic_view(frame)?, none),
             };
@@ -130,51 +128,6 @@ impl IosPlatformView {
         let clear_color: *mut AnyObject = msg_send![class!(UIColor), clearColor];
         let _: () = msg_send![view, setBackgroundColor: clear_color];
         Ok(view)
-    }
-
-    /// Create a UIView with an AVPlayerLayer for video playback; returns the
-    /// view and the layer (null without a known `player_id`).
-    #[cfg(target_os = "ios")]
-    unsafe fn create_video_player_view(
-        frame: ObjcCGRect,
-        params: &PlatformViewParams,
-    ) -> Result<(*mut AnyObject, *mut AnyObject), String> {
-        // Create a container UIView
-        let uiview_class = class!(UIView);
-        let view: *mut AnyObject = msg_send![uiview_class, alloc];
-        let view: *mut AnyObject = msg_send![view, initWithFrame: frame];
-        if view.is_null() {
-            return Err("Failed to create UIView for video_player".into());
-        }
-
-        let black_color: *mut AnyObject = msg_send![class!(UIColor), blackColor];
-        let _: () = msg_send![view, setBackgroundColor: black_color];
-
-        #[allow(unused_mut)]
-        let mut content_layer: *mut AnyObject = std::ptr::null_mut();
-        // If a player_id is provided, try to get the AVPlayer and create AVPlayerLayer
-        #[cfg(not(feature = "video_player"))]
-        let _ = params;
-        #[cfg(feature = "video_player")]
-        if let Some(player_id_str) = params.creation_params.get("player_id") {
-            if let Ok(player_id) = player_id_str.parse::<u32>() {
-                // Get AVPlayer from the video_player package's PLAYERS map
-                if let Some(player_ptr) = crate::packages::video_player::ios_get_player(player_id) {
-                    let player_layer: *mut AnyObject =
-                        msg_send![class!(AVPlayerLayer), playerLayerWithPlayer: player_ptr];
-                    if !player_layer.is_null() {
-                        // Set video gravity to aspect fit
-                        let gravity = Self::make_nsstring("AVLayerVideoGravityResizeAspect");
-                        let _: () = msg_send![player_layer, setVideoGravity: gravity];
-                        let view_layer: *mut AnyObject = msg_send![view, layer];
-                        let _: () = msg_send![view_layer, addSublayer: player_layer];
-                        content_layer = player_layer;
-                    }
-                }
-            }
-        }
-
-        Ok((view, content_layer))
     }
 
     /// Create a WKWebView.

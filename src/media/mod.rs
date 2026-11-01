@@ -1,8 +1,8 @@
 //! Video frames drawn inside the GPUI scene, decoded by the platform and
 //! imported on the GPU without CPU copies.
 //!
-//! Unlike `packages::video_player`, which shows a native view over the GPUI
-//! surface, these frames are ordinary scene content: they clip, round, layer
+//! Unlike a native view over the GPUI surface (the removed
+//! `packages::video_player`), these frames are ordinary scene content: they clip, round, layer
 //! and scroll like images, and GPUI can draw on top of them.
 //!
 //! Each frame is drawn through `Window::paint_image` with a placeholder
@@ -72,19 +72,20 @@ pub enum Source {
 impl VideoFrames {
     /// Opens a local video file and starts playing it with the platform's player.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        Self::open_with(path, Source::Platform)
+        Self::open_source(Source::File(path.as_ref()))
     }
 
-    /// Opens a local video file and starts playing it, decoded by `source`.
-    pub fn open_with(path: impl AsRef<Path>, source: Source) -> anyhow::Result<Self> {
-        #[cfg(target_os = "android")]
-        let inner = Decoder::open(path.as_ref(), source)?;
-        #[cfg(not(target_os = "android"))]
-        let inner = match source {
-            Source::Platform => Decoder::open(path.as_ref())?,
-            #[allow(unreachable_patterns)]
-            _ => anyhow::bail!("{source:?} is not implemented on this platform yet"),
-        };
+    /// Opens an `http(s)` URL and starts playing it as it streams in.
+    ///
+    /// On Android this connects before it returns, so call it off a
+    /// latency-sensitive path; on iOS it returns at once and the duration and
+    /// size are zero until the stream is ready.
+    pub fn open_url(url: &str) -> anyhow::Result<Self> {
+        Self::open_source(Source::Url(url))
+    }
+
+    fn open_source(source: Source) -> anyhow::Result<Self> {
+        let inner = Decoder::open(source)?;
         // Drawn by the atlas only while no frame is registered (before the
         // first frame, or after a device loss until the next one).
         let placeholder = image::Frame::new(image::RgbaImage::new(1, 1));
@@ -203,36 +204,12 @@ fn uv_mapping(crop: (i32, i32, u32, u32), buffer: (u32, u32), rotation: i32) -> 
     ]
 }
 
-/// The YCbCr → RGB conversion for 8-bit video, as the planes shader takes
-/// it: (Y offset, Y scale, chroma offset, chroma scale), then the R, G and B
-/// rows applied to (Y, Cb, Cr, 0). BT.709 or BT.601, limited or full range.
-#[cfg_attr(not(all(feature = "ffmpeg", target_os = "android")), allow(dead_code))]
-fn yuv_to_rgb(bt709: bool, full_range: bool) -> [f32; 16] {
-    let (kr, kb) = if bt709 { (0.2126, 0.0722) } else { (0.299, 0.114) };
-    let kg = 1.0 - kr - kb;
-    let range = if full_range {
-        [0.0, 1.0, 128.0 / 255.0, 1.0]
-    } else {
-        [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0]
-    };
-    [
-        range[0],
-        range[1],
-        range[2],
-        range[3],
-        1.0,
-        0.0,
-        2.0 - 2.0 * kr,
-        0.0,
-        1.0,
-        -(2.0 - 2.0 * kb) * kb / kg,
-        -(2.0 - 2.0 * kr) * kr / kg,
-        0.0,
-        1.0,
-        2.0 - 2.0 * kb,
-        0.0,
-        0.0,
-    ]
+/// What a decoder plays.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+enum Source<'a> {
+    File(&'a Path),
+    Url(&'a str),
 }
 
 /// Where no decoder exists yet: [`VideoFrames::open`] fails, so no value of
@@ -243,7 +220,7 @@ enum Decoder {}
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[allow(clippy::unused_self)]
 impl Decoder {
-    fn open(_path: &Path) -> anyhow::Result<Self> {
+    fn open(_source: Source) -> anyhow::Result<Self> {
         anyhow::bail!("video frames are only implemented on Android and iOS")
     }
     fn video_size(&self) -> Size<DevicePixels> {
