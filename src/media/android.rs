@@ -22,7 +22,9 @@ use ndk_sys as ffi;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr, CString};
 use std::os::fd::AsRawFd;
-use super::player::{monotonic_ns, play_video, Shared, VideoOutput, VideoSource, POLL};
+use super::player::{
+    monotonic_ns, play_audio, play_video, AudioOutput, AudioSink, AudioSource, Shared, VideoOutput, VideoSource, POLL,
+};
 use super::Source;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -35,8 +37,6 @@ use std::time::{Duration, Instant};
 /// and one in flight on the GPU.
 const MAX_IMAGES: i32 = 4;
 const DEQUEUE_TIMEOUT_US: i64 = 10_000;
-/// How long a seek waits for the audio stream's first timestamp.
-const HOLD_TIMEOUT: Duration = Duration::from_millis(500);
 /// Imported frames per drift report in the log.
 const DRIFT_REPORT_FRAMES: u32 = 300;
 /// `MediaFormat.KEY_ROTATION`, spelled out: the NDK constant needs API 28.
@@ -177,7 +177,7 @@ impl Decoder {
                 let shared = shared.clone();
                 move || {
                     attached(move || {
-                        if let Err(error) = play_audio(&audio, &shared) {
+                        if let Err(error) = play_audio::<Stream>(audio.as_mut(), &shared) {
                             log::error!("video: audio stopped: {error:#}");
                         }
                         // The video goes on by the monotonic clock.
@@ -363,163 +363,6 @@ impl Drop for Decoder {
     }
 }
 
-/// What an audio source produced.
-pub(super) enum AudioOutput {
-    Pending,
-    End,
-    /// The output switched to this sample rate and channel count.
-    Format((i32, i32)),
-    /// Interleaved 16-bit samples, valid until `release`.
-    Samples { pts: i64, data: *const i16, frames: usize },
-}
-
-/// Playback state shared by the UI, video and audio threads.
-struct Shared {
-    state: Mutex<State>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct State {
-    playing: bool,
-    looping: bool,
-    stop: bool,
-    ended: bool,
-    /// Whether the audio thread is playing and owns the clock.
-    audio: bool,
-    /// Set by a seek until its first output; the clock stands at the target.
-    holding: bool,
-    seek_generation: u64,
-    seek_target_us: i64,
-    /// The clock: media time `anchor_us` at monotonic time `anchor_ns`,
-    /// advancing while `running`.
-    anchor_us: i64,
-    anchor_ns: i64,
-    running: bool,
-    /// When the clock last started; audio timestamps from before are stale.
-    started_ns: i64,
-    /// Where each track's output ended, once it has, since the last seek.
-    video_end_us: Option<i64>,
-    audio_end_us: Option<i64>,
-}
-
-impl State {
-    fn should_run(&self) -> bool {
-        self.wants_sound() && !self.holding
-    }
-
-    /// Whether the audio stream should play: also while holding after a seek,
-    /// so that its first timestamp can start the clock.
-    fn wants_sound(&self) -> bool {
-        self.playing && !self.ended && crate::android::jni::app_visible()
-    }
-
-    fn position_at(&self, now_ns: i64) -> i64 {
-        if self.running {
-            self.anchor_us + (now_ns - self.anchor_ns) / 1000
-        } else {
-            self.anchor_us
-        }
-    }
-
-    /// Starts or stops the clock when `should_run` changed: play, pause,
-    /// seek, end, or the app going to or coming back from the background.
-    fn settle(&mut self) {
-        let run = self.should_run();
-        if run != self.running {
-            let now = monotonic_ns();
-            self.anchor_us = self.position_at(now);
-            self.anchor_ns = now;
-            self.running = run;
-            if run {
-                self.started_ns = now;
-            }
-        }
-    }
-
-    fn seek(&mut self, target_us: i64) {
-        self.seek_generation += 1;
-        self.seek_target_us = target_us;
-        self.anchor_us = target_us;
-        self.anchor_ns = monotonic_ns();
-        self.running = false;
-        self.holding = true;
-        self.ended = false;
-        self.video_end_us = None;
-        self.audio_end_us = None;
-    }
-}
-
-impl Shared {
-    /// The state, with the clock settled.
-    fn lock(&self) -> MutexGuard<'_, State> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.settle();
-        state
-    }
-
-    fn update(&self, change: impl FnOnce(&mut State)) {
-        let mut state = self.lock();
-        change(&mut state);
-        state.settle();
-        drop(state);
-        self.changed.notify_all();
-    }
-
-    /// Waits for a change or `timeout`, then returns the settled state.
-    fn wait<'a>(&self, state: MutexGuard<'a, State>, timeout: Duration) -> MutexGuard<'a, State> {
-        let (mut state, _) = self
-            .changed
-            .wait_timeout(state, timeout)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.settle();
-        state
-    }
-
-    /// Moves the clock to the audio stream's timestamp: `media_us` was heard
-    /// at `time_ns`.
-    /// The first one after a seek ends the hold and starts the clock there.
-    fn sync(&self, generation: u64, media_us: i64, time_ns: i64) {
-        let mut state = self.lock();
-        if state.seek_generation != generation {
-            return;
-        }
-        if state.holding {
-            state.holding = false;
-            state.settle();
-        } else if !state.running || time_ns <= state.started_ns {
-            return;
-        }
-        state.anchor_us = media_us;
-        state.anchor_ns = time_ns;
-        drop(state);
-        self.changed.notify_all();
-    }
-
-    /// Waits until the clock reaches `pts`; returns how late that is, or
-    /// `None` when a seek or stop came first.
-    fn wait_until(&self, generation: u64, pts: i64) -> Option<i64> {
-        let mut state = self.lock();
-        loop {
-            if state.stop || state.seek_generation != generation {
-                return None;
-            }
-            let position = state.position_at(monotonic_ns());
-            if position >= pts {
-                return Some(position - pts);
-            }
-            let wait = if state.running {
-                Duration::from_micros((pts - position) as u64).min(POLL)
-            } else {
-                POLL
-            };
-            state = self.wait(state, wait);
-        }
-    }
-}
-
-/// Decodes video and renders each frame into the reader when the clock
-/// reaches it; drops late frames and, after a seek, those before the target.
 /// Runs a playback thread's body attached to the JVM. A URL extractor talks
 /// to the media server through Java binder objects, and deleting it (when the
 /// track drops at the end of `body`) aborts on a thread without a JNI env.
@@ -530,187 +373,6 @@ fn attached(body: impl FnOnce()) {
     });
     if let Err(error) = result {
         log::error!("video: attaching the playback thread to the JVM failed: {error}");
-    }
-}
-
-fn play_video(track: &Track, shared: &Shared) -> Result<()> {
-    let codec = track.codec.0.as_ptr();
-    let (mut generation, mut target, mut input_done, mut first, mut last_us) = (0, 0, false, false, 0);
-    loop {
-        let mut state = shared.lock();
-        if state.stop {
-            return Ok(());
-        }
-        if state.seek_generation != generation {
-            generation = state.seek_generation;
-            target = state.seek_target_us;
-            drop(state);
-            track.seek(target)?;
-            (input_done, first) = (false, true);
-            continue;
-        }
-        if let Some(video_end) = state.video_end_us {
-            // Ends (or loops) once both tracks ran out and the clock passed them.
-            let audio_end = if state.audio { state.audio_end_us } else { Some(video_end) };
-            if let Some(audio_end) = audio_end {
-                if !state.ended && state.position_at(monotonic_ns()) >= video_end.max(audio_end) {
-                    if state.looping {
-                        state.seek(0);
-                    } else {
-                        state.ended = true;
-                    }
-                    state.settle();
-                    drop(state);
-                    shared.changed.notify_all();
-                    continue;
-                }
-            }
-            drop(shared.wait(state, POLL));
-            continue;
-        }
-        drop(state);
-
-        if !input_done {
-            input_done = track.feed()?;
-        }
-        // SAFETY: the codec is owned by this thread; the index comes from it.
-        unsafe {
-            let mut info = std::mem::zeroed::<ffi::AMediaCodecBufferInfo>();
-            let index = ffi::AMediaCodec_dequeueOutputBuffer(codec, &mut info, DEQUEUE_TIMEOUT_US);
-            if index < 0 {
-                // Try-again, format and buffer changes need nothing here.
-                continue;
-            }
-            let index = index as usize;
-            if info.flags & ffi::AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM as u32 != 0 {
-                status(ffi::AMediaCodec_releaseOutputBuffer(codec, index, false))?;
-                shared.update(|state| {
-                    if state.seek_generation == generation {
-                        state.video_end_us = Some(last_us.max(target));
-                        state.holding &= state.audio;
-                    }
-                });
-                continue;
-            }
-            let pts = info.presentationTimeUs;
-            last_us = pts;
-            let render = if pts < target {
-                false
-            } else if first {
-                // The first frame after a seek shows at once, even when paused.
-                first = false;
-                shared.update(|state| {
-                    if state.seek_generation == generation && !state.audio {
-                        state.holding = false;
-                    }
-                });
-                true
-            } else {
-                shared.wait_until(generation, pts).is_some_and(|late| late <= LATE_US)
-            };
-            status(ffi::AMediaCodec_releaseOutputBuffer(codec, index, render))?;
-        }
-    }
-}
-
-/// Decodes audio and writes it to an AAudio stream, which paces the thread;
-/// the stream's timestamps drive the clock.
-fn play_audio(source: &mut dyn AudioSource, shared: &Shared) -> Result<()> {
-    let mut stream: Option<Stream> = None;
-    let (mut generation, mut target) = (0, 0);
-    // When the first samples since the last seek went to the stream.
-    let mut first_write: Option<Instant> = None;
-    // Frames written before the first sample since the last seek, and its time.
-    let mut base: Option<(i64, i64)> = None;
-    let mut end_us = 0;
-    loop {
-        let state = shared.lock();
-        if state.stop {
-            return Ok(());
-        }
-        if state.seek_generation != generation {
-            generation = state.seek_generation;
-            target = state.seek_target_us;
-            drop(state);
-            source.seek(target)?;
-            if let Some(stream) = &stream {
-                stream.pause_and_flush();
-            }
-            (first_write, base) = (None, None);
-            continue;
-        }
-        let (running, holding, finished) = (state.running, state.holding, state.audio_end_us.is_some());
-        if let Some(stream) = &stream {
-            stream.follow(state.wants_sound());
-        }
-        if (!running && !holding) || finished {
-            drop(shared.wait(state, POLL));
-            continue;
-        }
-        drop(state);
-
-        let (mut pts, data, frames) = match source.next()? {
-            AudioOutput::Pending => continue,
-            AudioOutput::Format((rate, channels)) => {
-                stream = Some(Stream::open(rate, channels)?);
-                continue;
-            }
-            AudioOutput::End => {
-                shared.update(|state| {
-                    if state.seek_generation == generation {
-                        state.audio_end_us = Some(end_us.max(target));
-                        state.holding = false;
-                    }
-                });
-                continue;
-            }
-            AudioOutput::Samples { pts, data, frames } => (pts, data, frames),
-        };
-        if stream.is_none() {
-            let (rate, channels) = source.format()?;
-            stream = Some(Stream::open(rate, channels)?);
-        }
-        let stream = stream.as_ref().ok_or_else(|| anyhow!("no audio stream"))?;
-        let (rate, channels) = (stream.rate as i64, stream.channels as usize);
-        let mut offset = 0;
-        if pts < target {
-            offset = (((target - pts) * rate / 1_000_000) as usize).min(frames);
-            pts += offset as i64 * 1_000_000 / rate;
-        }
-        if offset < frames {
-            let (base_frames, base_us) = *base.get_or_insert((stream.frames_written(), pts));
-            end_us = pts + (frames - offset) as i64 * 1_000_000 / rate;
-            while offset < frames {
-                let state = shared.lock();
-                if state.stop || state.seek_generation != generation {
-                    break;
-                }
-                let sound = state.wants_sound();
-                drop(state);
-                stream.follow(sound);
-                // Blocks while the stream's buffer is full, which paces this thread.
-                // SAFETY: the source keeps `frames` frames at `data` until `release`.
-                let written = unsafe { stream.write(data.add(offset * channels).cast(), frames - offset)? };
-                offset += written;
-                if written > 0 {
-                    first_write.get_or_insert_with(Instant::now);
-                }
-                // Without timestamps the clock starts on its own.
-                if first_write.is_some_and(|time| time.elapsed() > HOLD_TIMEOUT) {
-                    shared.update(|state| {
-                        if state.seek_generation == generation {
-                            state.holding = false;
-                        }
-                    });
-                }
-                if let Some((frame, time_ns)) = stream.timestamp() {
-                    if frame >= base_frames {
-                        shared.sync(generation, base_us + (frame - base_frames) * 1_000_000 / rate, time_ns);
-                    }
-                }
-            }
-        }
-        source.release()?;
     }
 }
 
@@ -1064,8 +726,7 @@ struct Stream {
     started: Cell<bool>,
 }
 
-impl Stream {
-    /// Opens a stream of 16-bit PCM at `rate` with `channels` channels.
+impl AudioSink for Stream {
     fn open(rate: i32, channels: i32) -> Result<Self> {
         // SAFETY: the builder is deleted once, after opening; the stream it
         // opens is owned by the returned value.
@@ -1089,7 +750,14 @@ impl Stream {
         }
     }
 
-    /// Starts or pauses the stream to match the clock.
+    fn rate(&self) -> i32 {
+        self.rate
+    }
+
+    fn channels(&self) -> i32 {
+        self.channels
+    }
+
     fn follow(&self, running: bool) {
         if running == self.started.get() {
             return;
@@ -1105,7 +773,6 @@ impl Stream {
         self.started.set(running);
     }
 
-    /// Pauses the stream and drops what it has not played.
     fn pause_and_flush(&self) {
         self.follow(false);
         // SAFETY: the stream is live; flushing needs the pause to complete.
@@ -1126,20 +793,15 @@ impl Stream {
         unsafe { ffi::AAudioStream_getFramesWritten(self.stream.as_ptr()) }
     }
 
-    /// Writes up to `frames` frames from `data`; returns how many it took.
-    ///
-    /// # Safety
-    /// `data` must hold `frames` frames of the stream's format.
-    unsafe fn write(&self, data: *const std::ffi::c_void, frames: usize) -> Result<usize> {
+    unsafe fn write(&self, data: *const i16, frames: usize) -> Result<usize> {
         // SAFETY: the stream is live; the caller vouches for `data`.
         let written = unsafe {
-            ffi::AAudioStream_write(self.stream.as_ptr(), data, frames as i32, POLL.as_nanos() as i64)
+            ffi::AAudioStream_write(self.stream.as_ptr(), data.cast(), frames as i32, POLL.as_nanos() as i64)
         };
         aaudio(written).context("AAudioStream_write")?;
         Ok(written as usize)
     }
 
-    /// The frame position last presented, and when, on the monotonic clock.
     fn timestamp(&self) -> Option<(i64, i64)> {
         let (mut frame, mut time) = (0, 0);
         // SAFETY: the stream is live; outputs are local.
