@@ -165,23 +165,27 @@ impl Decoder {
             .spawn({
                 let shared = shared.clone();
                 move || {
-                    if let Err(error) = play_video(&mut video, &shared) {
-                        log::error!("video: decoding stopped: {error:#}");
-                    }
+                    attached(move || {
+                        if let Err(error) = play_video(&video, &shared) {
+                            log::error!("video: decoding stopped: {error:#}");
+                        }
+                    })
                 }
             })?];
         if let Some(mut audio) = audio {
             threads.push(std::thread::Builder::new().name("gpui-audio".into()).spawn({
                 let shared = shared.clone();
                 move || {
-                    if let Err(error) = play_audio(audio.as_mut(), &shared) {
-                        log::error!("video: audio stopped: {error:#}");
-                    }
-                    // The video goes on by the monotonic clock.
-                    shared.update(|state| {
-                        state.audio = false;
-                        state.holding = false;
-                    });
+                    attached(move || {
+                        if let Err(error) = play_audio(&audio, &shared) {
+                            log::error!("video: audio stopped: {error:#}");
+                        }
+                        // The video goes on by the monotonic clock.
+                        shared.update(|state| {
+                            state.audio = false;
+                            state.holding = false;
+                        });
+                    })
                 }
             })?);
         }
@@ -369,13 +373,244 @@ pub(super) enum AudioOutput {
     Samples { pts: i64, data: *const i16, frames: usize },
 }
 
-pub(super) trait AudioSource {
-    /// The sample rate and channel count before any `Format` output.
-    fn format(&self) -> Result<(i32, i32)>;
-    fn seek(&mut self, target_us: i64) -> Result<()>;
-    fn next(&mut self) -> Result<AudioOutput>;
-    /// Gives back the samples of the last `Samples` output.
-    fn release(&mut self) -> Result<()>;
+/// Playback state shared by the UI, video and audio threads.
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    playing: bool,
+    looping: bool,
+    stop: bool,
+    ended: bool,
+    /// Whether the audio thread is playing and owns the clock.
+    audio: bool,
+    /// Set by a seek until its first output; the clock stands at the target.
+    holding: bool,
+    seek_generation: u64,
+    seek_target_us: i64,
+    /// The clock: media time `anchor_us` at monotonic time `anchor_ns`,
+    /// advancing while `running`.
+    anchor_us: i64,
+    anchor_ns: i64,
+    running: bool,
+    /// When the clock last started; audio timestamps from before are stale.
+    started_ns: i64,
+    /// Where each track's output ended, once it has, since the last seek.
+    video_end_us: Option<i64>,
+    audio_end_us: Option<i64>,
+}
+
+impl State {
+    fn should_run(&self) -> bool {
+        self.wants_sound() && !self.holding
+    }
+
+    /// Whether the audio stream should play: also while holding after a seek,
+    /// so that its first timestamp can start the clock.
+    fn wants_sound(&self) -> bool {
+        self.playing && !self.ended && crate::android::jni::app_visible()
+    }
+
+    fn position_at(&self, now_ns: i64) -> i64 {
+        if self.running {
+            self.anchor_us + (now_ns - self.anchor_ns) / 1000
+        } else {
+            self.anchor_us
+        }
+    }
+
+    /// Starts or stops the clock when `should_run` changed: play, pause,
+    /// seek, end, or the app going to or coming back from the background.
+    fn settle(&mut self) {
+        let run = self.should_run();
+        if run != self.running {
+            let now = monotonic_ns();
+            self.anchor_us = self.position_at(now);
+            self.anchor_ns = now;
+            self.running = run;
+            if run {
+                self.started_ns = now;
+            }
+        }
+    }
+
+    fn seek(&mut self, target_us: i64) {
+        self.seek_generation += 1;
+        self.seek_target_us = target_us;
+        self.anchor_us = target_us;
+        self.anchor_ns = monotonic_ns();
+        self.running = false;
+        self.holding = true;
+        self.ended = false;
+        self.video_end_us = None;
+        self.audio_end_us = None;
+    }
+}
+
+impl Shared {
+    /// The state, with the clock settled.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.settle();
+        state
+    }
+
+    fn update(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.lock();
+        change(&mut state);
+        state.settle();
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Waits for a change or `timeout`, then returns the settled state.
+    fn wait<'a>(&self, state: MutexGuard<'a, State>, timeout: Duration) -> MutexGuard<'a, State> {
+        let (mut state, _) = self
+            .changed
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.settle();
+        state
+    }
+
+    /// Moves the clock to the audio stream's timestamp: `media_us` was heard
+    /// at `time_ns`.
+    /// The first one after a seek ends the hold and starts the clock there.
+    fn sync(&self, generation: u64, media_us: i64, time_ns: i64) {
+        let mut state = self.lock();
+        if state.seek_generation != generation {
+            return;
+        }
+        if state.holding {
+            state.holding = false;
+            state.settle();
+        } else if !state.running || time_ns <= state.started_ns {
+            return;
+        }
+        state.anchor_us = media_us;
+        state.anchor_ns = time_ns;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Waits until the clock reaches `pts`; returns how late that is, or
+    /// `None` when a seek or stop came first.
+    fn wait_until(&self, generation: u64, pts: i64) -> Option<i64> {
+        let mut state = self.lock();
+        loop {
+            if state.stop || state.seek_generation != generation {
+                return None;
+            }
+            let position = state.position_at(monotonic_ns());
+            if position >= pts {
+                return Some(position - pts);
+            }
+            let wait = if state.running {
+                Duration::from_micros((pts - position) as u64).min(POLL)
+            } else {
+                POLL
+            };
+            state = self.wait(state, wait);
+        }
+    }
+}
+
+/// Decodes video and renders each frame into the reader when the clock
+/// reaches it; drops late frames and, after a seek, those before the target.
+/// Runs a playback thread's body attached to the JVM. A URL extractor talks
+/// to the media server through Java binder objects, and deleting it (when the
+/// track drops at the end of `body`) aborts on a thread without a JNI env.
+fn attached(body: impl FnOnce()) {
+    let result = crate::android::jni::with_env(|_| {
+        body();
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::error!("video: attaching the playback thread to the JVM failed: {error}");
+    }
+}
+
+fn play_video(track: &Track, shared: &Shared) -> Result<()> {
+    let codec = track.codec.0.as_ptr();
+    let (mut generation, mut target, mut input_done, mut first, mut last_us) = (0, 0, false, false, 0);
+    loop {
+        let mut state = shared.lock();
+        if state.stop {
+            return Ok(());
+        }
+        if state.seek_generation != generation {
+            generation = state.seek_generation;
+            target = state.seek_target_us;
+            drop(state);
+            track.seek(target)?;
+            (input_done, first) = (false, true);
+            continue;
+        }
+        if let Some(video_end) = state.video_end_us {
+            // Ends (or loops) once both tracks ran out and the clock passed them.
+            let audio_end = if state.audio { state.audio_end_us } else { Some(video_end) };
+            if let Some(audio_end) = audio_end {
+                if !state.ended && state.position_at(monotonic_ns()) >= video_end.max(audio_end) {
+                    if state.looping {
+                        state.seek(0);
+                    } else {
+                        state.ended = true;
+                    }
+                    state.settle();
+                    drop(state);
+                    shared.changed.notify_all();
+                    continue;
+                }
+            }
+            drop(shared.wait(state, POLL));
+            continue;
+        }
+        drop(state);
+
+        if !input_done {
+            input_done = track.feed()?;
+        }
+        // SAFETY: the codec is owned by this thread; the index comes from it.
+        unsafe {
+            let mut info = std::mem::zeroed::<ffi::AMediaCodecBufferInfo>();
+            let index = ffi::AMediaCodec_dequeueOutputBuffer(codec, &mut info, DEQUEUE_TIMEOUT_US);
+            if index < 0 {
+                // Try-again, format and buffer changes need nothing here.
+                continue;
+            }
+            let index = index as usize;
+            if info.flags & ffi::AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM as u32 != 0 {
+                status(ffi::AMediaCodec_releaseOutputBuffer(codec, index, false))?;
+                shared.update(|state| {
+                    if state.seek_generation == generation {
+                        state.video_end_us = Some(last_us.max(target));
+                        state.holding &= state.audio;
+                    }
+                });
+                continue;
+            }
+            let pts = info.presentationTimeUs;
+            last_us = pts;
+            let render = if pts < target {
+                false
+            } else if first {
+                // The first frame after a seek shows at once, even when paused.
+                first = false;
+                shared.update(|state| {
+                    if state.seek_generation == generation && !state.audio {
+                        state.holding = false;
+                    }
+                });
+                true
+            } else {
+                shared.wait_until(generation, pts).is_some_and(|late| late <= LATE_US)
+            };
+            status(ffi::AMediaCodec_releaseOutputBuffer(codec, index, render))?;
+        }
+    }
 }
 
 /// Decodes audio and writes it to an AAudio stream, which paces the thread;
