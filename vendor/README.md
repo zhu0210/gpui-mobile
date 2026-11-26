@@ -17,12 +17,13 @@ When upstream gpui-kit and Ely move to a new `gpui-pre` version, bump the pins
 in the root `Cargo.toml` and `example/Cargo.toml`, then:
 
 ```sh
-cargo fetch --target x86_64-unknown-linux-gnu
 vendor/update.sh <version>
 ```
 
-It copies the crate from the cargo registry, applies the patch and writes it
-again against the new version. A hunk that no longer applies stops it: fix it
+It copies the crate from the cargo registry (fetching it there first: the
+repository can't resolve before the crate is re-vendored, as `offscreen` is
+missing from the published one), applies the patch and writes it again against
+the new version. A hunk that no longer applies stops it: fix it
 by hand in `vendor/gpui-pre-wgpu`, then `vendor/update.sh <version> --repatch`.
 
 Then check each system: `cargo test --lib`, `cargo ndk -t arm64-v8a check
