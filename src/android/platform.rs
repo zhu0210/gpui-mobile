@@ -98,37 +98,145 @@ impl AndroidClipboard {
     }
 }
 
-// ── stub: credential store ────────────────────────────────────────────────────
+// ── credential store ──────────────────────────────────────────────────────────
 
 /// Android credential store backed by the Android Keystore system.
 ///
-/// Stubbed with an in-memory map; replace with a real JNI implementation.
+/// One item per service: the username and value, framed here, are sealed by
+/// `dev.gpui.mobile.GpuiSecureStore` with AES-256-GCM under a non-exportable key in
+/// `AndroidKeyStore`, and the sealed bytes live in the app's private files. Every failure (no
+/// JVM, the host did not package `GpuiSecureStore.java`, the Keystore refused) is an error,
+/// never a silent in-memory copy: a caller must know when a secret was not kept.
 #[derive(Default)]
-pub struct AndroidCredentialStore {
-    store: std::collections::HashMap<(String, String), Vec<u8>>,
-}
+pub struct AndroidCredentialStore;
+
+const SECURE_STORE_CLASS: &str = "dev.gpui.mobile.GpuiSecureStore";
 
 impl AndroidCredentialStore {
-    pub fn write(&mut self, service: &str, username: &str, password: &[u8]) -> Result<()> {
-        self.store.insert(
-            (service.to_string(), username.to_string()),
-            password.to_vec(),
-        );
-        Ok(())
+    /// Keeps `password` under `service`, replacing whatever the service held (under any username).
+    pub fn write(&self, service: &str, username: &str, password: &[u8]) -> Result<()> {
+        let mut framed = frame(username, password)?;
+        let result = secure_store_call(service, Some(&framed), "write");
+        framed.iter_mut().for_each(|b| *b = 0);
+        result.map(drop)
     }
 
+    /// The username and value kept under `service`, if any.
+    pub fn read_item(&self, service: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(mut framed) = secure_store_call(service, None, "read")? else {
+            return Ok(None);
+        };
+        let item = unframe(&framed);
+        framed.iter_mut().for_each(|b| *b = 0);
+        item.map(Some)
+    }
+
+    /// The value kept under `service` for `username`; `None` when the service holds another
+    /// username's value or nothing.
     pub fn read(&self, service: &str, username: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .store
-            .get(&(service.to_string(), username.to_string()))
-            .cloned())
+            .read_item(service)?
+            .and_then(|(name, value)| (name == username).then_some(value)))
     }
 
-    pub fn delete(&mut self, service: &str, username: &str) -> Result<()> {
-        self.store
-            .remove(&(service.to_string(), username.to_string()));
-        Ok(())
+    /// Forgets whatever `service` holds.
+    pub fn delete(&self, service: &str, _username: &str) -> Result<()> {
+        secure_store_call(service, None, "delete").map(drop)
     }
+}
+
+/// `[u16 BE username length][username][value]`.
+fn frame(username: &str, value: &[u8]) -> Result<Vec<u8>> {
+    let name = username.as_bytes();
+    let len = u16::try_from(name.len()).map_err(|_| anyhow::anyhow!("username too long"))?;
+    let mut framed = Vec::with_capacity(2 + name.len() + value.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(name);
+    framed.extend_from_slice(value);
+    Ok(framed)
+}
+
+/// [`frame`]'s bytes back into the username and value.
+fn unframe(framed: &[u8]) -> Result<(String, Vec<u8>)> {
+    let cut = || anyhow::anyhow!("stored credential is cut short");
+    let (len, rest) = framed.split_first_chunk::<2>().ok_or_else(cut)?;
+    let len = u16::from_be_bytes(*len) as usize;
+    if rest.len() < len {
+        return Err(cut());
+    }
+    let (name, value) = rest.split_at(len);
+    let name = String::from_utf8(name.to_vec())
+        .map_err(|_| anyhow::anyhow!("stored username isn't UTF-8"))?;
+    Ok((name, value.to_vec()))
+}
+
+/// Calls `GpuiSecureStore.<method>(Context, String service[, byte[] value])`; `read` returns
+/// the stored bytes (`None` when there are none), the others `None`.
+fn secure_store_call(service: &str, value: Option<&[u8]>, method: &str) -> Result<Option<Vec<u8>>> {
+    use super::jni as jni_helpers;
+    use jni::objects::{JByteArray, JValue};
+
+    jni_helpers::with_env(|env| {
+        let fail = |env: &mut jni::Env, e: jni::errors::Error| {
+            // The Java side throws on every failure; its stack trace (which never holds the
+            // value) goes to logcat, the message to the caller.
+            env.exception_describe();
+            env.exception_clear();
+            format!("secure store {method} failed: {e}")
+        };
+        let activity = jni_helpers::activity(env)?;
+        let cls = jni_helpers::find_app_class(env, SECURE_STORE_CLASS)?;
+        let j_service = env.new_string(service).map_err(|e| fail(env, e))?;
+        match (method, value) {
+            ("write", Some(value)) => {
+                let j_value = env.byte_array_from_slice(value).map_err(|e| fail(env, e))?;
+                env.call_static_method(
+                    &cls,
+                    jni::jni_str!("write"),
+                    jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;[B)V"),
+                    &[
+                        JValue::Object(&activity),
+                        JValue::Object(&j_service),
+                        JValue::Object(&j_value),
+                    ],
+                )
+                .map_err(|e| fail(env, e))?;
+                Ok(None)
+            }
+            ("read", None) => {
+                let obj = env
+                    .call_static_method(
+                        &cls,
+                        jni::jni_str!("read"),
+                        jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)[B"),
+                        &[JValue::Object(&activity), JValue::Object(&j_service)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|e| fail(env, e))?;
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let array = env
+                    .cast_local::<JByteArray>(obj)
+                    .map_err(|e| fail(env, e))?;
+                env.convert_byte_array(&array)
+                    .map(Some)
+                    .map_err(|e| fail(env, e))
+            }
+            ("delete", None) => {
+                env.call_static_method(
+                    &cls,
+                    jni::jni_str!("delete"),
+                    jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+                    &[JValue::Object(&activity), JValue::Object(&j_service)],
+                )
+                .map_err(|e| fail(env, e))?;
+                Ok(None)
+            }
+            _ => Err(format!("secure store: bad call {method}")),
+        }
+    })
+    .map_err(|e| anyhow::anyhow!(e))
 }
 
 // ── platform state ────────────────────────────────────────────────────────────
@@ -160,7 +268,6 @@ struct AndroidPlatformState {
 
     // ── I/O ───────────────────────────────────────────────────────────────────
     clipboard: AndroidClipboard,
-    credentials: AndroidCredentialStore,
 
     // ── lifecycle callbacks ───────────────────────────────────────────────────
     /// The `on_finish_launching` closure passed to `run()`.
@@ -482,7 +589,6 @@ impl AndroidPlatform {
                 displays,
                 text_system,
                 clipboard: AndroidClipboard::default(),
-                credentials: AndroidCredentialStore::default(),
                 finish_launching: None,
                 quit_callback: None,
                 reopen_callback: None,
@@ -790,20 +896,17 @@ impl AndroidPlatform {
 
     /// Store credentials in the Android Keystore.
     pub fn write_credentials(&self, service: &str, username: &str, password: &[u8]) -> Result<()> {
-        self.state
-            .lock()
-            .credentials
-            .write(service, username, password)
+        AndroidCredentialStore.write(service, username, password)
     }
 
     /// Read credentials from the Android Keystore.
     pub fn read_credentials(&self, service: &str, username: &str) -> Result<Option<Vec<u8>>> {
-        self.state.lock().credentials.read(service, username)
+        AndroidCredentialStore.read(service, username)
     }
 
     /// Delete credentials from the Android Keystore.
     pub fn delete_credentials(&self, service: &str, username: &str) -> Result<()> {
-        self.state.lock().credentials.delete(service, username)
+        AndroidCredentialStore.delete(service, username)
     }
 
     // ── misc platform queries ─────────────────────────────────────────────────
@@ -1404,25 +1507,16 @@ impl Platform for AndroidPlatform {
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
-        let result = self.state.lock().credentials.write(url, username, password);
-        Task::ready(result)
+        Task::ready(AndroidCredentialStore.write(url, username, password))
     }
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        // The credential store is keyed by (service, username) but the
-        // Platform trait only provides `url`.  Use a fixed username for now.
-        let result = self
-            .state
-            .lock()
-            .credentials
-            .read(url, "default")
-            .map(|opt| opt.map(|pw| ("default".to_string(), pw)));
-        Task::ready(result)
+        // One item per service, so the username comes back with the value.
+        Task::ready(AndroidCredentialStore.read_item(url))
     }
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        let result = self.state.lock().credentials.delete(url, "default");
-        Task::ready(result)
+        Task::ready(AndroidCredentialStore.delete(url, ""))
     }
 
     fn platform_info(&self) -> gpui::PlatformInfo {
@@ -1761,28 +1855,12 @@ mod tests {
     // ── credentials ───────────────────────────────────────────────────────────
 
     #[test]
-    fn credentials_round_trip() {
-        let p = headless();
-        p.write_credentials("svc", "user", b"pass123").unwrap();
-        let result = p.read_credentials("svc", "user").unwrap();
-        assert_eq!(result.as_deref(), Some(b"pass123".as_slice()));
-    }
-
-    #[test]
-    fn credentials_delete() {
-        let p = headless();
-        p.write_credentials("svc", "user", b"pass").unwrap();
-        p.delete_credentials("svc", "user").unwrap();
-        assert!(p.read_credentials("svc", "user").unwrap().is_none());
-    }
-
-    #[test]
-    fn credentials_missing_returns_none() {
-        let p = headless();
-        assert!(p
-            .read_credentials("no-such-service", "user")
-            .unwrap()
-            .is_none());
+    fn credentials_frame_round_trip() {
+        let framed = super::frame("store key", b"pass123").unwrap();
+        let (name, value) = super::unframe(&framed).unwrap();
+        assert_eq!((name.as_str(), value.as_slice()), ("store key", b"pass123".as_slice()));
+        assert!(super::unframe(&framed[..5]).is_err());
+        assert!(super::unframe(&[]).is_err());
     }
 
     // ── misc platform queries ─────────────────────────────────────────────────
