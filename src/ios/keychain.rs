@@ -31,6 +31,7 @@ unsafe extern "C" {
 
     fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
     fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+    fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef) -> OSStatus;
     fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
 }
 
@@ -65,20 +66,26 @@ fn check(what: &str, status: OSStatus) -> Result<()> {
 }
 
 /// Keeps `password` under `service` for `username`, replacing whatever the service held.
+///
+/// Updates the item in place and adds one only when there is none, so a failure at any point
+/// leaves the previous credential intact; a write never deletes.
 pub fn write(service: &str, username: &str, password: &[u8]) -> Result<()> {
-    // `SecItemAdd` refuses a duplicate, and one item per service keeps `read` unambiguous.
-    delete(service)?;
     // SAFETY: reading immutable constants exported by the Security framework.
-    let attributes = unsafe {
-        query(
-            service,
-            vec![
-                (k(kSecAttrAccount), CFString::new(username).into_CFType()),
-                (k(kSecValueData), CFData::from_buffer(password).into_CFType()),
-                (k(kSecAttrAccessible), k(kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)),
-            ],
+    let (account, data, accessible) = unsafe {
+        (
+            (k(kSecAttrAccount), CFString::new(username).into_CFType()),
+            (k(kSecValueData), CFData::from_buffer(password).into_CFType()),
+            (k(kSecAttrAccessible), k(kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)),
         )
     };
+    let changes = CFDictionary::from_CFType_pairs(&[account.clone(), data.clone(), accessible.clone()]);
+    let q = query(service, Vec::new());
+    // SAFETY: both dictionaries map Security keys to CF values.
+    let status = unsafe { SecItemUpdate(q.as_concrete_TypeRef(), changes.as_concrete_TypeRef()) };
+    if status != ERR_SEC_ITEM_NOT_FOUND {
+        return check("update", status);
+    }
+    let attributes = query(service, vec![account, data, accessible]);
     // SAFETY: a dictionary of Security keys to CF values; a null result asks for nothing back.
     check("add", unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), std::ptr::null_mut()) })
 }
