@@ -12,6 +12,7 @@ mod dispatcher;
 mod display;
 mod document_picker;
 mod events;
+mod keychain;
 pub mod ffi;
 mod platform;
 pub mod platform_view;
