@@ -1518,16 +1518,20 @@ impl Platform for AndroidPlatform {
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
-        Task::ready(AndroidCredentialStore.write(url, username, password))
+        let (url, username, password) = (url.to_owned(), username.to_owned(), password.to_vec());
+        Platform::background_executor(self)
+            .spawn(async move { AndroidCredentialStore.write(&url, &username, &password) })
     }
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         // One item per service, so the username comes back with the value.
-        Task::ready(AndroidCredentialStore.read_item(url))
+        let url = url.to_owned();
+        Platform::background_executor(self).spawn(async move { AndroidCredentialStore.read_item(&url) })
     }
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        Task::ready(AndroidCredentialStore.delete(url, ""))
+        let url = url.to_owned();
+        Platform::background_executor(self).spawn(async move { AndroidCredentialStore.delete(&url, "") })
     }
 
     fn platform_info(&self) -> gpui::PlatformInfo {
