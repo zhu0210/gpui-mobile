@@ -77,6 +77,8 @@ public final class GpuiCamera {
         Surface previewSurface;
         Size previewSize;
         boolean enableAudio;
+        /** The app's private cache, where stills go (never the shared gallery). */
+        File cacheDir;
         int flashMode = FLASH_OFF;
         String videoPath;
         boolean isRecording;
@@ -123,6 +125,7 @@ public final class GpuiCamera {
             CameraSession session = new CameraSession();
             session.cameraId = cameraId;
             session.enableAudio = enableAudio;
+            session.cacheDir = activity.getCacheDir();
 
             // Start background thread
             session.backgroundThread = new HandlerThread("CameraBackground");
@@ -313,12 +316,10 @@ public final class GpuiCamera {
                         buffer.get(bytes);
 
                         String fileName = "photo_" + UUID.randomUUID().toString() + ".jpg";
-                        File file = new File(Environment.getExternalStoragePublicDirectory(
-                                Environment.DIRECTORY_PICTURES), fileName);
-                        // Fallback to cache dir
-                        if (!file.getParentFile().exists()) {
-                            file = new File(System.getProperty("java.io.tmpdir"), fileName);
-                        }
+                        // The app's private cache: a still can hold anything the camera saw
+                        // (a code, a document), so it never goes to the shared Pictures folder,
+                        // which also needs a storage permission from Android 10 on.
+                        File file = new File(session.cacheDir, fileName);
 
                         try (FileOutputStream fos = new FileOutputStream(file)) {
                             fos.write(bytes);
