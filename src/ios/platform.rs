@@ -356,17 +356,16 @@ impl Platform for IosPlatform {
         }
     }
 
-    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
-        // Would use iOS Keychain Services
-        Task::ready(Err(anyhow!("Keychain not yet implemented for iOS")))
+    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        Task::ready(super::keychain::write(url, username, password))
     }
 
-    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        Task::ready(Err(anyhow!("Keychain not yet implemented for iOS")))
+    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        Task::ready(super::keychain::read(url))
     }
 
-    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
-        Task::ready(Err(anyhow!("Keychain not yet implemented for iOS")))
+    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
+        Task::ready(super::keychain::delete(url))
     }
 
     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {
