@@ -5,7 +5,9 @@ use super::{
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 use std::collections::HashMap;
-use std::sync::{mpsc, Mutex, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::Duration;
 
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {}
@@ -16,14 +18,19 @@ extern "C" {}
 // ── Session state ───────────────────────────────────────────────────────────
 
 struct SessionState {
-    session: *mut AnyObject,       // AVCaptureSession
-    device: *mut AnyObject,        // AVCaptureDevice
-    device_input: *mut AnyObject,  // AVCaptureDeviceInput
-    photo_output: *mut AnyObject,  // AVCapturePhotoOutput
-    video_output: *mut AnyObject,  // AVCaptureMovieFileOutput (may be null)
+    session: *mut AnyObject,       // AVCaptureSession (retained)
+    device: *mut AnyObject,        // AVCaptureDevice (retained)
+    device_input: *mut AnyObject,  // AVCaptureDeviceInput (retained)
+    photo_output: *mut AnyObject,  // AVCapturePhotoOutput (retained)
+    video_output: *mut AnyObject,  // AVCaptureMovieFileOutput (retained, may be null)
     preview_layer: *mut AnyObject, // AVCaptureVideoPreviewLayer (may be null)
     _enable_audio: bool,
-    _audio_input: *mut AnyObject, // AVCaptureDeviceInput for audio (may be null)
+    _audio_input: *mut AnyObject,  // AVCaptureDeviceInput for audio (retained, may be null)
+    /// Whether the preview session should currently be running; read by the background
+    /// start/stop threads under `lifecycle` so a stale stop never kills a newer start.
+    active: Arc<AtomicBool>,
+    /// Serialises `startRunning` and `stopRunning` off the main thread.
+    lifecycle: Arc<Mutex<()>>,
 }
 
 // SAFETY: all pointers are ObjC objects accessed on the main thread or under lock
@@ -124,8 +131,6 @@ extern "C" fn photo_did_finish(
                     // Get dimensions from CGImage
                     let cg_image: *mut AnyObject = msg_send![photo, CGImageRepresentation];
                     let (width, height) = if !cg_image.is_null() {
-                        let _: usize = msg_send![class!(UIImage), imageWithCGImage: cg_image];
-                        // Use CGImageGetWidth/Height
                         let w: usize = CGImageGetWidth(cg_image);
                         let h: usize = CGImageGetHeight(cg_image);
                         (w as u32, h as u32)
@@ -447,6 +452,13 @@ pub fn create_camera(
         // Commit configuration
         let _: () = msg_send![session, commitConfiguration];
 
+        // Retain autoreleased ObjC objects stored in SessionState so they outlive the current pool.
+        let _: *mut AnyObject = msg_send![device, retain];
+        let _: *mut AnyObject = msg_send![input, retain];
+        if !audio_input.is_null() {
+            let _: *mut AnyObject = msg_send![audio_input, retain];
+        }
+
         let id = next_id();
         sessions().as_mut().unwrap().insert(
             id,
@@ -459,6 +471,8 @@ pub fn create_camera(
                 preview_layer: std::ptr::null_mut(),
                 _enable_audio: enable_audio,
                 _audio_input: audio_input,
+                active: Arc::new(AtomicBool::new(false)),
+                lifecycle: Arc::new(Mutex::new(())),
             },
         );
 
@@ -466,53 +480,136 @@ pub fn create_camera(
     }
 }
 
-pub fn stop_preview_session(handle: &CameraHandle) -> Result<(), String> {
-    unsafe {
-        let mut guard = sessions();
-        let state = guard
-            .as_mut()
-            .unwrap()
-            .get_mut(&handle.id)
-            .ok_or("Invalid camera handle")?;
-        let _: () = msg_send![state.session, stopRunning];
-        // Preview layer removal is handled by the platform view system
-        Ok(())
-    }
-}
-
-pub fn take_picture(handle: &CameraHandle) -> Result<CapturedImage, String> {
-    let (tx, rx) = mpsc::channel();
-    *PHOTO_RESULT.lock().unwrap() = Some(tx);
-
-    unsafe {
+/// Start the underlying `AVCaptureSession` on a background thread so the UI thread never blocks
+/// waiting for camera hardware spin-up.
+pub fn start_preview_session(handle: &CameraHandle) -> Result<(), String> {
+    let (session_addr, active, lifecycle) = {
         let guard = sessions();
         let state = guard
             .as_ref()
             .unwrap()
             .get(&handle.id)
             .ok_or("Invalid camera handle")?;
-
-        // Create photo settings
-        let settings: *mut AnyObject = msg_send![class!(AVCapturePhotoSettings), photoSettings];
-        if settings.is_null() {
-            return Err("Failed to create photo settings".into());
+        state.active.store(true, Ordering::Release);
+        unsafe {
+            let _: *mut AnyObject = msg_send![state.session, retain];
         }
+        (
+            state.session as usize,
+            state.active.clone(),
+            state.lifecycle.clone(),
+        )
+    };
+    std::thread::spawn(move || {
+        let _guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let session = session_addr as *mut AnyObject;
+            if active.load(Ordering::Acquire) {
+                let running: Bool = msg_send![session, isRunning];
+                if !running.as_bool() {
+                    let _: () = msg_send![session, startRunning];
+                }
+            }
+            let _: () = msg_send![session, release];
+        });
+    });
+    Ok(())
+}
 
-        // Create delegate
-        let delegate_cls = photo_delegate_class();
-        let delegate: *mut AnyObject = msg_send![delegate_cls, alloc];
-        let delegate: *mut AnyObject = msg_send![delegate, init];
-
-        // Capture
-        let _: () = msg_send![state.photo_output,
-            capturePhotoWithSettings: settings,
-            delegate: delegate
-        ];
+pub fn stop_preview_session(handle: &CameraHandle) -> Result<(), String> {
+    let stop_work = {
+        let guard = sessions();
+        let state = guard
+            .as_ref()
+            .unwrap()
+            .get(&handle.id)
+            .ok_or("Invalid camera handle")?;
+        let was_active = state.active.swap(false, Ordering::AcqRel);
+        if was_active {
+            unsafe {
+                let _: *mut AnyObject = msg_send![state.session, retain];
+            }
+            Some((
+                state.session as usize,
+                state.active.clone(),
+                state.lifecycle.clone(),
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some((session_addr, active, lifecycle)) = stop_work {
+        std::thread::spawn(move || {
+            let _guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let session = session_addr as *mut AnyObject;
+                if !active.load(Ordering::Acquire) {
+                    let running: Bool = msg_send![session, isRunning];
+                    if running.as_bool() {
+                        let _: () = msg_send![session, stopRunning];
+                    }
+                }
+                let _: () = msg_send![session, release];
+            });
+        });
     }
+    Ok(())
+}
 
-    // Wait for result
-    rx.recv()
-        .map_err(|_| "Photo capture channel closed".to_string())?
+pub fn take_picture(handle: &CameraHandle) -> Result<CapturedImage, String> {
+    let rx = objc2::rc::autoreleasepool(|_| -> Result<mpsc::Receiver<Result<CapturedImage, String>>, String> {
+        unsafe {
+            let guard = sessions();
+            let state = guard
+                .as_ref()
+                .unwrap()
+                .get(&handle.id)
+                .ok_or("Invalid camera handle")?;
+
+            let running: Bool = msg_send![state.session, isRunning];
+            if !running.as_bool() {
+                return Err("Camera session is not running yet".into());
+            }
+
+            let video_type = nsstring("vide");
+            let conn: *mut AnyObject = msg_send![state.photo_output, connectionWithMediaType: video_type];
+            if conn.is_null() {
+                return Err("Camera photo output is not ready".into());
+            }
+
+            // Create photo settings
+            let settings: *mut AnyObject = msg_send![class!(AVCapturePhotoSettings), photoSettings];
+            if settings.is_null() {
+                return Err("Failed to create photo settings".into());
+            }
+
+            // Create delegate (AVCapturePhotoOutput retains it until capture completes)
+            let delegate_cls = photo_delegate_class();
+            let delegate: *mut AnyObject = msg_send![delegate_cls, alloc];
+            let delegate: *mut AnyObject = msg_send![delegate, init];
+            let delegate: *mut AnyObject = msg_send![delegate, autorelease];
+
+            let (tx, rx) = mpsc::channel();
+            *PHOTO_RESULT.lock().unwrap() = Some(tx);
+
+            // Capture
+            let _: () = msg_send![state.photo_output,
+                capturePhotoWithSettings: settings,
+                delegate: delegate
+            ];
+
+            Ok(rx)
+        }
+    })?;
+
+    // Wait for result with a timeout so cancellation or session interruption never deadlocks.
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(res) => res,
+        Err(_) => {
+            *PHOTO_RESULT.lock().unwrap() = None;
+            Err("Photo capture timed out".to_string())
+        }
+    }
 }
 
 pub fn start_video_recording(handle: &CameraHandle) -> Result<(), String> {
@@ -780,10 +877,21 @@ pub fn set_camera(handle: &CameraHandle, camera: &CameraDescription) -> Result<(
 
         let _: () = msg_send![session, addInput: new_input];
 
+        let _: *mut AnyObject = msg_send![new_device, retain];
+        let _: *mut AnyObject = msg_send![new_input, retain];
+        let old_device = state.device;
+        let old_input = state.device_input;
         state.device = new_device;
         state.device_input = new_input;
 
         let _: () = msg_send![session, commitConfiguration];
+
+        if !old_device.is_null() {
+            let _: () = msg_send![old_device, release];
+        }
+        if !old_input.is_null() {
+            let _: () = msg_send![old_input, release];
+        }
 
         Ok(())
     }
@@ -796,13 +904,37 @@ pub fn dispose(handle: CameraHandle) -> Result<(), String> {
     };
 
     if let Some(state) = state {
-        unsafe {
-            let _: () = msg_send![state.session, stopRunning];
-
-            if !state.preview_layer.is_null() {
+        state.active.store(false, Ordering::Release);
+        if !state.preview_layer.is_null() {
+            unsafe {
                 let _: () = msg_send![state.preview_layer, removeFromSuperlayer];
             }
         }
+        let session_addr = state.session as usize;
+        let device_addr = state.device as usize;
+        let input_addr = state.device_input as usize;
+        let photo_addr = state.photo_output as usize;
+        let video_addr = state.video_output as usize;
+        let audio_addr = state._audio_input as usize;
+        let lifecycle = state.lifecycle;
+        std::thread::spawn(move || {
+            let _guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let session = session_addr as *mut AnyObject;
+                if !session.is_null() {
+                    let running: Bool = msg_send![session, isRunning];
+                    if running.as_bool() {
+                        let _: () = msg_send![session, stopRunning];
+                    }
+                    let _: () = msg_send![session, release];
+                }
+                for ptr in [device_addr, input_addr, photo_addr, video_addr, audio_addr] {
+                    if ptr != 0 {
+                        let _: () = msg_send![ptr as *mut AnyObject, release];
+                    }
+                }
+            });
+        });
     }
 
     Ok(())
