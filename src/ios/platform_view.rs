@@ -155,11 +155,11 @@ impl IosPlatformView {
                     let player_layer: *mut AnyObject =
                         msg_send![class!(AVPlayerLayer), playerLayerWithPlayer: player_ptr];
                     if !player_layer.is_null() {
-                        let _: () = msg_send![player_layer, setFrame: frame];
+                        let local = ObjcCGRect::new(0.0, 0.0, frame.width, frame.height);
+                        let _: () = msg_send![player_layer, setFrame: local];
                         // Set video gravity to aspect fit
                         let gravity = Self::make_nsstring("AVLayerVideoGravityResizeAspect");
                         let _: () = msg_send![player_layer, setVideoGravity: gravity];
-                        let _: () = msg_send![gravity, release];
                         let view_layer: *mut AnyObject = msg_send![view, layer];
                         let _: () = msg_send![view_layer, addSublayer: player_layer];
                     }
@@ -221,7 +221,6 @@ impl IosPlatformView {
                         msg_send![class!(NSURLRequest), requestWithURL: nsurl];
                     let _: *mut AnyObject = msg_send![webview, loadRequest: request];
                 }
-                let _: () = msg_send![ns_url_str, release];
             }
         } else if let Some(html) = params.creation_params.get("html") {
             if !html.is_empty() {
@@ -229,7 +228,6 @@ impl IosPlatformView {
                 let base_url: *mut AnyObject = std::ptr::null_mut();
                 let _: *mut AnyObject =
                     msg_send![webview, loadHTMLString: ns_html, baseURL: base_url];
-                let _: () = msg_send![ns_html, release];
             }
         }
 
@@ -262,12 +260,14 @@ impl IosPlatformView {
                         msg_send![class!(AVCaptureVideoPreviewLayer), alloc];
                     let layer: *mut AnyObject = msg_send![layer, initWithSession: session_ptr];
                     if !layer.is_null() {
-                        let _: () = msg_send![layer, setFrame: frame];
+                        let local = ObjcCGRect::new(0.0, 0.0, frame.width, frame.height);
+                        let _: () = msg_send![layer, setFrame: local];
                         let gravity = Self::make_nsstring("AVLayerVideoGravityResizeAspectFill");
                         let _: () = msg_send![layer, setVideoGravity: gravity];
-                        let _: () = msg_send![gravity, release];
+                        Self::sync_preview_orientation(layer);
                         let view_layer: *mut AnyObject = msg_send![view, layer];
                         let _: () = msg_send![view_layer, addSublayer: layer];
+                        let _: () = msg_send![layer, release];
                     }
                 }
             }
@@ -348,6 +348,59 @@ impl IosPlatformView {
         Err("No GPUI window available to host platform view".to_string())
     }
 
+    /// Matches a preview layer's video orientation to the active window scene's interface orientation
+    /// (on iOS `UIInterfaceOrientation` 1..=4 maps 1-to-1 to `AVCaptureVideoOrientation` 1..=4).
+    #[cfg(target_os = "ios")]
+    unsafe fn sync_preview_orientation(layer: *mut AnyObject) {
+        let conn: *mut AnyObject = msg_send![layer, connection];
+        if conn.is_null() {
+            return;
+        }
+        let supported: objc2::runtime::Bool = msg_send![conn, isVideoOrientationSupported];
+        if !supported.as_bool() {
+            return;
+        }
+        let orientation = Self::interface_orientation();
+        let video_orientation: isize = if (1..=4).contains(&orientation) {
+            orientation
+        } else {
+            1 // AVCaptureVideoOrientationPortrait
+        };
+        let _: () = msg_send![conn, setVideoOrientation: video_orientation];
+    }
+
+    #[cfg(target_os = "ios")]
+    unsafe fn interface_orientation() -> isize {
+        let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+        if app.is_null() {
+            return 1;
+        }
+        let scenes: *mut AnyObject = msg_send![app, connectedScenes];
+        let arr: *mut AnyObject = if scenes.is_null() {
+            std::ptr::null_mut()
+        } else {
+            msg_send![scenes, allObjects]
+        };
+        let count: usize = if arr.is_null() { 0 } else { msg_send![arr, count] };
+        let mut fallback: isize = 1;
+        for i in 0..count {
+            let scene: *mut AnyObject = msg_send![arr, objectAtIndex: i];
+            let is_win: bool = msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+            if !is_win {
+                continue;
+            }
+            let orient: isize = msg_send![scene, interfaceOrientation];
+            let state: isize = msg_send![scene, activationState];
+            if state == 0 && orient != 0 {
+                return orient;
+            }
+            if fallback == 1 && orient != 0 {
+                fallback = orient;
+            }
+        }
+        fallback
+    }
+
     /// Shows a view opened on its own, with no element to place it (`webview::load_url`): it
     /// covers the window below `top` and right of `left`, above GPUI's content, and follows the
     /// window's size.
@@ -375,7 +428,39 @@ impl IosPlatformView {
         Ok(())
     }
 
-    /// Update the native view's frame.
+    /// Inserts this view above GPUI's Metal view at its own `bounds` (used by `camera_preview`,
+    /// which sizes and positions the view via `set_bounds` over a reserved GPUI region).
+    #[cfg(target_os = "ios")]
+    fn attach_above(&self) -> Result<(), String> {
+        if self.inserted.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let native_view = *self.native_view.lock().unwrap();
+        if native_view.is_null() {
+            self.inserted.store(false, Ordering::Relaxed);
+            return Err("View is null (disposed?)".to_string());
+        }
+        let window = super::ffi::IOS_WINDOW_LIST
+            .get()
+            .and_then(|wrapper| unsafe { (*wrapper.0.get()).last().copied() })
+            .filter(|window| !window.is_null())
+            .ok_or_else(|| {
+                self.inserted.store(false, Ordering::Relaxed);
+                "No GPUI window available to host platform view".to_string()
+            })?;
+        unsafe {
+            let vc_view: *mut AnyObject = msg_send![(*window).view_controller_ptr(), view];
+            if vc_view.is_null() {
+                self.inserted.store(false, Ordering::Relaxed);
+                return Err("The GPUI window has no view".into());
+            }
+            let _: () = msg_send![vc_view, addSubview: native_view];
+        }
+        Ok(())
+    }
+
+    /// Update the native view's frame (and its video/camera sublayers, which Core Animation does
+    /// not resize automatically when the host UIView's frame changes).
     #[cfg(target_os = "ios")]
     fn update_native_frame(&self, bounds: &PlatformViewBounds) {
         let view = *self.native_view.lock().unwrap();
@@ -390,6 +475,30 @@ impl IosPlatformView {
                 bounds.height as f64,
             );
             let _: () = msg_send![view, setFrame: frame];
+            if self.view_type == "camera_preview" || self.view_type == "video_player" {
+                let local = ObjcCGRect::new(0.0, 0.0, bounds.width as f64, bounds.height as f64);
+                let view_layer: *mut AnyObject = msg_send![view, layer];
+                if !view_layer.is_null() {
+                    let sublayers: *mut AnyObject = msg_send![view_layer, sublayers];
+                    let count: usize = if sublayers.is_null() {
+                        0
+                    } else {
+                        msg_send![sublayers, count]
+                    };
+                    if count > 0 {
+                        let _: () = msg_send![class!(CATransaction), begin];
+                        let _: () = msg_send![class!(CATransaction), setDisableActions: true];
+                        for i in 0..count {
+                            let sublayer: *mut AnyObject = msg_send![sublayers, objectAtIndex: i];
+                            let _: () = msg_send![sublayer, setFrame: local];
+                            if self.view_type == "camera_preview" {
+                                Self::sync_preview_orientation(sublayer);
+                            }
+                        }
+                        let _: () = msg_send![class!(CATransaction), commit];
+                    }
+                }
+            }
         }
     }
 }
@@ -460,11 +569,17 @@ impl PlatformView for IosPlatformView {
         }
         #[cfg(target_os = "ios")]
         {
-            let view = *self.native_view.lock().unwrap();
+            let view = {
+                let mut guard = self.native_view.lock().unwrap();
+                let v = *guard;
+                *guard = std::ptr::null_mut();
+                v
+            };
             if !view.is_null() {
                 unsafe {
-                    // Remove from superview if it was added to one.
+                    // Remove from superview if it was added to one, then release our +1 ref.
                     let _: () = msg_send![view, removeFromSuperview];
+                    let _: () = msg_send![view, release];
                 }
             }
         }
@@ -496,6 +611,8 @@ impl PlatformViewFactory for IosPlatformViewFactory {
             let view = IosPlatformView::new(&self.view_type, params)?;
             if params.creation_params.contains_key("overlay") {
                 view.show_as_overlay(params.bounds.x as f64, params.bounds.y as f64)?;
+            } else if self.view_type == "camera_preview" {
+                view.attach_above()?;
             }
             Ok(Box::new(view))
         }
