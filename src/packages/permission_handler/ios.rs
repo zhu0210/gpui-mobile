@@ -71,9 +71,12 @@ pub fn check_permission(permission: Permission) -> Result<PermissionStatus, Stri
 }
 
 unsafe fn check_av_authorization(media_type: &str) -> Result<PermissionStatus, String> {
-    let ns_media = nsstring(media_type);
-    let status: i64 = msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: ns_media];
-    Ok(av_status_to_permission(status))
+    objc2::rc::autoreleasepool(|_| {
+        let ns_media = nsstring(media_type);
+        let status: i64 =
+            msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: ns_media];
+        Ok(av_status_to_permission(status))
+    })
 }
 
 fn av_status_to_permission(status: i64) -> PermissionStatus {
@@ -240,22 +243,26 @@ pub fn request_permission(permission: Permission) -> Result<PermissionStatus, St
 }
 
 unsafe fn request_av_authorization(media_type: &str) -> Result<PermissionStatus, String> {
-    let (tx, rx) = mpsc::channel();
-    let ns_media = nsstring(media_type);
+    let rx = objc2::rc::autoreleasepool(|_| {
+        let (tx, rx) = mpsc::channel();
+        let ns_media = nsstring(media_type);
 
-    let block = block2::RcBlock::new(move |granted: Bool| {
-        let status = if granted.as_bool() {
-            PermissionStatus::Granted
-        } else {
-            PermissionStatus::PermanentlyDenied
-        };
-        let _ = tx.send(status);
+        let block = block2::RcBlock::new(move |granted: Bool| {
+            let status = if granted.as_bool() {
+                PermissionStatus::Granted
+            } else {
+                PermissionStatus::PermanentlyDenied
+            };
+            let _ = tx.send(status);
+        });
+
+        let _: () = msg_send![class!(AVCaptureDevice),
+            requestAccessForMediaType: ns_media,
+            completionHandler: &*block
+        ];
+
+        rx
     });
-
-    let _: () = msg_send![class!(AVCaptureDevice),
-        requestAccessForMediaType: ns_media,
-        completionHandler: &*block
-    ];
 
     rx.recv()
         .map_err(|_| "AV authorization request failed".to_string())

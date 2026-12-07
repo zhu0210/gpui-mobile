@@ -208,6 +208,13 @@ pub fn start_preview(handle: &mut CameraHandle) -> Result<(), String> {
 
     let pv_handle = PlatformViewRegistry::global().create_view("camera_preview", params)?;
     handle.preview_handle = Some(Arc::new(pv_handle));
+    #[cfg(target_os = "ios")]
+    if let Err(e) = ios::start_preview_session(handle) {
+        if let Some(pv) = handle.preview_handle.take() {
+            pv.dispose();
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
