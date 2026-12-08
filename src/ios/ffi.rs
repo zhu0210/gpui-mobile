@@ -603,7 +603,11 @@ pub fn run_app_with_assets(assets: impl gpui::AssetSource) {
         let callback = unsafe { (*state.finish_launching.get()).take() };
         if let Some(callback) = callback {
             log::info!("GPUI iOS: Invoking Application::run callback");
+            // Windows open from a task now (`App::open_window`): run it, and
+            // what it queues on this thread, before the host asks for the window.
+            super::dispatcher::hold_main_thread_work();
             callback();
+            super::dispatcher::run_held_main_thread_work(256);
         }
     }
 }

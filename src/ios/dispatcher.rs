@@ -8,7 +8,7 @@
 #![allow(non_snake_case)]
 
 use gpui::{PlatformDispatcher, Priority, RunnableVariant};
-use std::thread;
+use std::{cell::RefCell, collections::VecDeque, thread};
 
 use objc2::runtime::Bool;
 use objc2::{class, msg_send};
@@ -53,6 +53,51 @@ fn priority_to_gcd(priority: Priority) -> i64 {
     }
 }
 
+thread_local! {
+    /// While `Some`, work for the main thread queued from the main thread waits
+    /// here instead of going to GCD, for [`run_held_main_thread_work`].
+    static HELD: RefCell<Option<VecDeque<RunnableVariant>>> = const { RefCell::new(None) };
+}
+
+/// Holds work queued for the main thread from the main thread until
+/// [`run_held_main_thread_work`].
+///
+/// `App::open_window` opens the window from a task, which GCD would only run
+/// once control is back in UIKit's run loop. An embedding host asks for the
+/// window as soon as the app's start returns (`gpui_ios_get_window`), so the
+/// start holds that task and runs it before returning.
+pub(crate) fn hold_main_thread_work() {
+    HELD.with(|held| {
+        held.borrow_mut().get_or_insert_with(VecDeque::new);
+    });
+}
+
+/// Runs the work held since [`hold_main_thread_work`], and the work it queues in
+/// turn, up to `limit` runnables; whatever is left goes to GCD as usual, and
+/// work is no longer held.
+pub(crate) fn run_held_main_thread_work(limit: usize) {
+    for _ in 0..limit {
+        let next = HELD.with(|held| held.borrow_mut().as_mut().and_then(VecDeque::pop_front));
+        match next {
+            Some(runnable) => {
+                runnable.run();
+            }
+            None => break,
+        }
+    }
+    let rest = HELD.with(|held| held.borrow_mut().take()).unwrap_or_default();
+    for runnable in rest {
+        dispatch_to_main_queue(runnable);
+    }
+}
+
+fn dispatch_to_main_queue(runnable: RunnableVariant) {
+    let context = runnable.into_raw().as_ptr() as *mut c_void;
+    unsafe {
+        dispatch_async_f(dispatch_get_main_queue(), context, Some(trampoline));
+    }
+}
+
 pub(crate) struct IosDispatcher;
 
 impl PlatformDispatcher for IosDispatcher {
@@ -75,9 +120,16 @@ impl PlatformDispatcher for IosDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        let context = runnable.into_raw().as_ptr() as *mut c_void;
-        unsafe {
-            dispatch_async_f(dispatch_get_main_queue(), context, Some(trampoline));
+        // Only the main thread ever holds work (`HELD` is per thread).
+        let runnable = HELD.with(|held| match held.borrow_mut().as_mut() {
+            Some(queue) => {
+                queue.push_back(runnable);
+                None
+            }
+            None => Some(runnable),
+        });
+        if let Some(runnable) = runnable {
+            dispatch_to_main_queue(runnable);
         }
     }
 
