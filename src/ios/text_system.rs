@@ -224,7 +224,48 @@ impl IosTextSystemState {
         Ok(())
     }
 
+    /// The fonts of the family `name`, or, for the families GPUI falls back to when one is
+    /// missing, the system font's.
+    ///
+    /// GPUI's `TextSystem::resolve_font` panics when neither the family asked for nor any of
+    /// its own fallback stack loads, and that stack names no system font: `.ZedMono` and
+    /// `.ZedSans` are fonts an app embeds, and the rest are other platforms' except Helvetica
+    /// and Arial. Should those two not load here either, the first lookup of a family the
+    /// device lacks would abort the app at launch. They stand in for "any font at all", so the
+    /// system font answers for them. A family that is really missing still fails, which is how
+    /// a caller tells installed from not.
     fn load_family(
+        &mut self,
+        name: &str,
+        features: &FontFeatures,
+        fallbacks: Option<&FontFallbacks>,
+    ) -> Result<SmallVec<[FontId; 4]>> {
+        const LAST_RESORTS: &[&str] = &["Helvetica", "Arial"];
+        match self.load_named_family(name, features, fallbacks) {
+            Ok(font_ids) if !font_ids.is_empty() => Ok(font_ids),
+            failed => {
+                let why = match &failed {
+                    Ok(_) => "no usable font in it".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                if !LAST_RESORTS.contains(&name) {
+                    log::debug!("font family '{name}' not loaded: {why}");
+                    return match failed {
+                        Ok(_) => Err(anyhow::anyhow!("no usable font in family '{name}'")),
+                        Err(e) => Err(e),
+                    };
+                }
+                log::warn!("font family '{name}' not loaded ({why}); the system font stands in");
+                let font_ids = self.load_named_family(".SystemUIFont", features, fallbacks)?;
+                if font_ids.is_empty() {
+                    anyhow::bail!("the system font has no usable face");
+                }
+                Ok(font_ids)
+            }
+        }
+    }
+
+    fn load_named_family(
         &mut self,
         name: &str,
         features: &FontFeatures,
