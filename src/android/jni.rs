@@ -1088,7 +1088,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                 if let Some(win) = platform.primary_window() {
                     win.set_active(true);
                     // The root insets may only be known once the window has focus.
-                    refresh_safe_area(app, &win);
+                    refresh_safe_area(&win, app);
                 }
             }
             // Resume platform views
@@ -1174,14 +1174,66 @@ pub fn run_event_loop(app: &AndroidApp) {
 /// With `adjustResize` the content rect also excludes the soft keyboard. iOS
 /// reports the keyboard apart from the safe area, so do the same here: the
 /// keyboard goes to [`crate::set_keyboard_height`] and the bottom inset keeps
-/// only the system bars.
+/// only the system bars. Under edge-to-edge the content rect covers the whole
+/// window, so the system bars' own insets count as well.
 fn refresh_safe_area(win: &super::window::AndroidWindow, app: &AndroidApp) {
     let cr = app.content_rect();
-    win.update_safe_area_from_content_rect(cr.left, cr.top, cr.right, cr.bottom);
+    win.update_safe_area(
+        (cr.left, cr.top, cr.right, cr.bottom),
+        query_system_bar_insets(),
+    );
     match bottom_insets() {
         Ok((ime, bars)) => win.set_keyboard_inset(ime, bars),
         Err(e) => log::debug!("refresh_safe_area: no window insets ({e})"),
     }
+}
+
+/// System-bar and display-cutout insets of the Activity window, in physical
+/// pixels as `(left, top, right, bottom)`. `None` when the decor view has no
+/// root insets yet or a JNI call fails.
+fn query_system_bar_insets() -> Option<(i32, i32, i32, i32)> {
+    with_env(|env| {
+        let activity_obj = activity(env)?;
+        macro_rules! object {
+            ($target:expr, $name:literal, $sig:literal) => {{
+                let value = env
+                    .call_method($target, jni::jni_str!($name), jni::jni_sig!($sig), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|e| {
+                        env.exception_clear();
+                        e.to_string()
+                    })?;
+                if value.is_null() {
+                    return Err(concat!($name, " returned null").into());
+                }
+                value
+            }};
+        }
+        let window = object!(&activity_obj, "getWindow", "()Landroid/view/Window;");
+        let decor = object!(&window, "getDecorView", "()Landroid/view/View;");
+        let insets = object!(
+            &decor,
+            "getRootWindowInsets",
+            "()Landroid/view/WindowInsets;"
+        );
+        macro_rules! edge {
+            ($name:literal) => {
+                env.call_method(&insets, jni::jni_str!($name), jni::jni_sig!("()I"), &[])
+                    .and_then(|v| v.i())
+                    .map_err(|e| {
+                        env.exception_clear();
+                        e.to_string()
+                    })?
+            };
+        }
+        Ok((
+            edge!("getSystemWindowInsetLeft"),
+            edge!("getSystemWindowInsetTop"),
+            edge!("getSystemWindowInsetRight"),
+            edge!("getSystemWindowInsetBottom"),
+        ))
+    })
+    .ok()
 }
 
 /// `(ime, system bars and cutout)` bottom insets in physical pixels, from
@@ -1735,44 +1787,88 @@ pub fn set_immersive(on: bool) {
     let result = with_env(|env| {
         let activity_obj = activity(env)?;
         let window = env
-            .call_method(&activity_obj, jni::jni_str!("getWindow"), jni::jni_sig!("()Landroid/view/Window;"), &[])
+            .call_method(
+                &activity_obj,
+                jni::jni_str!("getWindow"),
+                jni::jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )
             .and_then(|v: jni::objects::JValueOwned| v.l())
             .map_err(|e| {
                 env.exception_clear();
                 e.to_string()
             })?;
         let ctl = env
-            .call_method(&window, jni::jni_str!("getInsetsController"), jni::jni_sig!("()Landroid/view/WindowInsetsController;"), &[])
+            .call_method(
+                &window,
+                jni::jni_str!("getInsetsController"),
+                jni::jni_sig!("()Landroid/view/WindowInsetsController;"),
+                &[],
+            )
             .and_then(|v: jni::objects::JValueOwned| v.l());
         match ctl {
             Ok(ctl) if !ctl.is_null() => {
                 // WindowInsets.Type.systemBars(), and BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE.
                 let bars: i32 = 1 | 2;
-                let _ = env.call_method(&ctl, jni::jni_str!("setSystemBarsBehavior"), jni::jni_sig!("(I)V"), &[JValue::Int(2)]);
+                let _ = env.call_method(
+                    &ctl,
+                    jni::jni_str!("setSystemBarsBehavior"),
+                    jni::jni_sig!("(I)V"),
+                    &[JValue::Int(2)],
+                );
                 let _ = if on {
-                    env.call_method(&ctl, jni::jni_str!("hide"), jni::jni_sig!("(I)V"), &[JValue::Int(bars)])
+                    env.call_method(
+                        &ctl,
+                        jni::jni_str!("hide"),
+                        jni::jni_sig!("(I)V"),
+                        &[JValue::Int(bars)],
+                    )
                 } else {
-                    env.call_method(&ctl, jni::jni_str!("show"), jni::jni_sig!("(I)V"), &[JValue::Int(bars)])
+                    env.call_method(
+                        &ctl,
+                        jni::jni_str!("show"),
+                        jni::jni_sig!("(I)V"),
+                        &[JValue::Int(bars)],
+                    )
                 };
                 env.exception_clear();
             }
             _ => {
                 env.exception_clear();
                 let decor = env
-                    .call_method(&window, jni::jni_str!("getDecorView"), jni::jni_sig!("()Landroid/view/View;"), &[])
+                    .call_method(
+                        &window,
+                        jni::jni_str!("getDecorView"),
+                        jni::jni_sig!("()Landroid/view/View;"),
+                        &[],
+                    )
                     .and_then(|v: jni::objects::JValueOwned| v.l())
                     .map_err(|e| {
                         env.exception_clear();
                         e.to_string()
                     })?;
                 let current = env
-                    .call_method(&decor, jni::jni_str!("getSystemUiVisibility"), jni::jni_sig!("()I"), &[])
+                    .call_method(
+                        &decor,
+                        jni::jni_str!("getSystemUiVisibility"),
+                        jni::jni_sig!("()I"),
+                        &[],
+                    )
                     .and_then(|v: jni::objects::JValueOwned| v.i())
                     .unwrap_or(0);
                 // IMMERSIVE_STICKY | FULLSCREEN | HIDE_NAVIGATION.
                 let flags = 0x1000 | 0x4 | 0x2;
-                let next = if on { current | flags } else { current & !flags };
-                let _ = env.call_method(&decor, jni::jni_str!("setSystemUiVisibility"), jni::jni_sig!("(I)V"), &[JValue::Int(next)]);
+                let next = if on {
+                    current | flags
+                } else {
+                    current & !flags
+                };
+                let _ = env.call_method(
+                    &decor,
+                    jni::jni_str!("setSystemUiVisibility"),
+                    jni::jni_sig!("(I)V"),
+                    &[JValue::Int(next)],
+                );
                 env.exception_clear();
             }
         }

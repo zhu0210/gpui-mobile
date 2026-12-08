@@ -35,9 +35,9 @@
 use anyhow::{Context as _, Result};
 use futures::channel::oneshot;
 use gpui::{
-    self, AtlasKey, AtlasTile, Capslock, DispatchEventResult, FrameRequestSource, GpuSpecs,
-    Modifiers, PlatformAtlas, PlatformDisplay, PlatformInputHandler, PlatformWindow, PromptButton,
-    PromptLevel, RequestFrameOptions, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    self, AtlasKey, AtlasTile, Capslock, DispatchEventResult, GpuSpecs, Modifiers, PlatformAtlas,
+    PlatformDisplay, PlatformInputHandler, PlatformWindow, PromptButton, PromptLevel,
+    RequestFrameOptions, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
     WindowVisibility,
 };
 use gpui_wgpu::{wgpu, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
@@ -1107,33 +1107,51 @@ impl AndroidWindow {
         state.safe_area_insets.to_logical(state.scale_factor)
     }
 
-    /// Update the safe area insets from the content rect provided by the system.
+    /// Update the safe area from the content rect and the system-bar insets.
     ///
-    /// `content_rect` is `(left, top, right, bottom)` in physical pixels — the
-    /// area of the window NOT covered by system bars.  We compute insets by
-    /// subtracting from the full window dimensions.
-    pub fn update_safe_area_from_content_rect(
+    /// With edge-to-edge enforced (target SDK 35+ on Android 15+) the content rect of
+    /// a NativeActivity spans the whole window and says nothing about the system
+    /// bars, so each edge takes the larger of the two sources. `content_rect` and
+    /// `system_bars` are `(left, top, right, bottom)` in physical pixels, the bars
+    /// `None` when unknown. Fires the safe-area callback when the result changes.
+    pub fn update_safe_area(
         &self,
-        content_left: i32,
-        content_top: i32,
-        content_right: i32,
-        content_bottom: i32,
+        content_rect: (i32, i32, i32, i32),
+        system_bars: Option<(i32, i32, i32, i32)>,
     ) {
-        let mut state = self.state.lock();
-        let insets = SafeAreaInsets {
-            top: content_top as f32,
-            bottom: (state.height - content_bottom).max(0) as f32,
-            left: content_left as f32,
-            right: (state.width - content_right).max(0) as f32,
+        let changed = {
+            let mut state = self.state.lock();
+            let insets = merge_safe_area(state.width, state.height, content_rect, system_bars);
+            let changed = insets != state.safe_area_insets;
+            if changed {
+                log::info!(
+                    "safe_area_insets updated: top={:.0} bottom={:.0} left={:.0} right={:.0} (physical px)",
+                    insets.top,
+                    insets.bottom,
+                    insets.left,
+                    insets.right,
+                );
+            }
+            state.safe_area_insets = insets;
+            changed
         };
-        log::info!(
-            "safe_area_insets updated: top={:.0} bottom={:.0} left={:.0} right={:.0} (physical px)",
-            insets.top,
-            insets.bottom,
-            insets.left,
-            insets.right,
-        );
-        state.safe_area_insets = insets;
+        if changed {
+            self.safe_area_changed();
+        }
+    }
+
+    /// Hand the safe area, in logical pixels, to the safe-area callback.
+    fn safe_area_changed(&self) {
+        let logical = self.safe_area_insets_logical();
+        // Fire the callback outside the lock: it calls back into GPUI.
+        let cb = self.state.lock().safe_area_callback.take();
+        if let Some(mut cb) = cb {
+            cb(logical);
+            let mut state = self.state.lock();
+            if state.safe_area_callback.is_none() {
+                state.safe_area_callback = Some(cb);
+            }
+        }
     }
 
     /// Move the soft keyboard out of the bottom safe-area inset.
@@ -1143,14 +1161,19 @@ impl AndroidWindow {
     /// it covers, as on iOS) goes to [`crate::set_keyboard_height`]. When it
     /// changes, GPUI re-lays out: the content size leaves the keyboard out.
     pub fn set_keyboard_inset(&self, ime_bottom: i32, bars_bottom: i32) {
-        let scale = {
+        let (scale, moved) = {
             let mut state = self.state.lock();
+            let mut moved = false;
             if ime_bottom > 0 {
                 log::info!("keyboard inset: {ime_bottom}, bottom safe area now {bars_bottom} (physical px)");
+                moved = state.safe_area_insets.bottom != bars_bottom as f32;
                 state.safe_area_insets.bottom = bars_bottom as f32;
             }
-            state.scale_factor
+            (state.scale_factor, moved)
         };
+        if moved {
+            self.safe_area_changed();
+        }
         let before = crate::keyboard_height();
         crate::set_keyboard_height(ime_bottom.max(0) as f32 / scale);
         if crate::keyboard_height() != before {
@@ -1381,10 +1404,11 @@ impl AndroidWindow {
         config: WgpuSurfaceConfig,
         backends: wgpu::Backends,
     ) -> std::result::Result<WgpuRenderer, FreshRendererError> {
-        let context = Self::create_context(raw, &config, backends).map_err(|error| FreshRendererError {
-            backend: wgpu::Backend::Noop,
-            error,
-        })?;
+        let context =
+            Self::create_context(raw, &config, backends).map_err(|error| FreshRendererError {
+                backend: wgpu::Backend::Noop,
+                error,
+            })?;
         let backend = match context.backend() {
             gpui_wgpu::WgpuBackend::Native(backend) => backend,
             _ => wgpu::Backend::Gl,
@@ -1575,10 +1599,6 @@ impl HasDisplayHandle for AndroidPlatformWindow {
 }
 
 impl PlatformWindow for AndroidPlatformWindow {
-    fn on_display_changed(&self, _: Box<dyn FnMut() + 'static>) {
-        // No-op: display changes are handled by the system on Android.
-    }
-
     fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
         let state = self.window.state.lock();
         let w = state.width as f32 / state.scale_factor;
