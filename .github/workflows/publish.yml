@@ -43,7 +43,7 @@ jobs:
         if: github.event_name == 'release'
         run: |
           CRATE_VERSION="v$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "gpui-mobile") | .version')"
+            | jq -r '.packages[] | select(.name == "gpui-pre-mobile") | .version')"
           TAG="${{ github.event.release.tag_name }}"
           echo "Crate version: $CRATE_VERSION"
           echo "Release tag:   $TAG"
@@ -79,11 +79,11 @@ jobs:
         if: success()
         run: |
           VERSION=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "gpui-mobile") | .version')
+            | jq -r '.packages[] | select(.name == "gpui-pre-mobile") | .version')
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry-run }}" = "true" ]; then
             echo "### 🧪 Dry-run publish succeeded" >> "$GITHUB_STEP_SUMMARY"
             echo "Version **$VERSION** is ready to publish." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "### 📦 Published gpui-mobile v$VERSION" >> "$GITHUB_STEP_SUMMARY"
-            echo "View on [crates.io](https://crates.io/crates/gpui-mobile)" >> "$GITHUB_STEP_SUMMARY"
+            echo "### 📦 Published gpui-pre-mobile v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+            echo "View on [crates.io](https://crates.io/crates/gpui-pre-mobile)" >> "$GITHUB_STEP_SUMMARY"
           fi

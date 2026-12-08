@@ -1,12 +1,12 @@
 [package]
-name = "gpui-mobile"
+name = "gpui-pre-mobile"
 version = "0.1.0"
 edition = "2021"
 authors = ["Balamurali Pandranki <balamurali@live.com>"]
 license = "GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0"
 description = "Mobile platform support for GPUI — iOS (wgpu/Metal) and Android (wgpu/Vulkan)"
-repository = "https://github.com/itsbalamurali/gpui-mobile"
-homepage = "https://github.com/itsbalamurali/gpui-mobile"
+repository = "https://github.com/longbridge/gpui-mobile"
+homepage = "https://github.com/longbridge/gpui-mobile"
 keywords = ["gui", "mobile", "ios", "android", "gpui"]
 categories = ["gui", "os"]
 readme = "README.md"
@@ -50,6 +50,7 @@ microphone = []
 media_session = []
 
 [lib]
+name = "gpui_mobile"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 # ── shared deps (all platforms) ──────────────────────────────────────────────
