@@ -263,7 +263,7 @@ fn open_main_window(cx: &mut App) {
         .unwrap_or(initial_screen);
     log::info!("Initial screen: {:?}", initial_screen);
 
-    match cx.open_window(
+    let window = cx.open_window(
         WindowOptions {
             window_bounds: None,
             ..Default::default()
@@ -272,7 +272,8 @@ fn open_main_window(cx: &mut App) {
             let router = cx.new(|_| Router::with_initial_screen(initial_screen));
             cx.new(|cx| gpui_kit::component::Root::new(router, window, cx))
         },
-    ) {
+    );
+    cx.spawn(async move |_| match window.await {
         Ok(_handle) => {
             #[cfg(target_os = "android")]
             log::info!("cx.open_window succeeded — Router is live");
@@ -284,7 +285,8 @@ fn open_main_window(cx: &mut App) {
             #[cfg(target_os = "ios")]
             eprintln!("cx.open_window failed: {_e:#}");
         }
-    }
+    })
+    .detach();
 
     cx.activate(true);
 }
