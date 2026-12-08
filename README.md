@@ -96,11 +96,11 @@ window drawn into a texture instead of onto the screen, for turning a view into
 an image (a share card, a long screenshot):
 
 ```rust
-// Open with the view to capture, then render from an async task
+// From an async task (`cx: AsyncApp`): open with the view to capture, then render
 // (`render` drives the window's own frame callbacks, which borrow the `App`).
-let window = OffscreenWindow::open(size(px(390.), px(844.)), 3.0, WindowAppearance::Light, cx, |window, cx| {
+let window = OffscreenWindow::open(size(px(390.), px(844.)), 3.0, WindowAppearance::Light, &mut cx, |window, cx| {
     cx.new(|cx| MyView::new(window, cx))
-})?;
+}).await?;
 window.layout(size(px(390.), px(844.)))?; // lay out without reading pixels back, e.g. to measure content
 let image = window.render(size(px(390.), content_height))?; // image::RgbaImage
 window.close(cx);
@@ -114,7 +114,7 @@ frame and the glyph and image tiles the offscreen windows uploaded are released.
 
 It needs `gpui-pre-wgpu`'s headless renderer, which upstream only builds for
 tests and benchmarks and which picks a Vulkan/GL device that iOS lacks. This
-repository vendors `gpui-pre-wgpu` 0.3.14 with that renderer behind an
+repository vendors `gpui-pre-wgpu` 0.3.16 with that renderer behind an
 `offscreen` feature, a constructor that takes the wgpu instance, and methods
 that release its render target and clear its sprite atlas
 (`vendor/gpui-pre-wgpu`). An application enabling `offscreen` must patch it the

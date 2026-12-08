@@ -1,5 +1,5 @@
-diff -ruN gpui-pre-wgpu-0.3.14/Cargo.toml gpui-pre-wgpu-patched/Cargo.toml
---- gpui-pre-wgpu-0.3.14/Cargo.toml
+diff -ruN gpui-pre-wgpu-0.3.16/Cargo.toml gpui-pre-wgpu-patched/Cargo.toml
+--- gpui-pre-wgpu-0.3.16/Cargo.toml
 +++ gpui-pre-wgpu-patched/Cargo.toml
 @@ -38,6 +38,7 @@
  ]
@@ -9,7 +9,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/Cargo.toml gpui-pre-wgpu-patched/Cargo.toml
  test-support = [
      "gpui/test-support",
      "dep:image",
-@@ -141,6 +142,9 @@
+@@ -140,6 +141,9 @@
  [dependencies.unicode-segmentation]
  version = "1.10"
  
@@ -19,8 +19,8 @@ diff -ruN gpui-pre-wgpu-0.3.14/Cargo.toml gpui-pre-wgpu-patched/Cargo.toml
  [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.wgpu]
  version = "30.0.1"
  features = [
-diff -ruN gpui-pre-wgpu-0.3.14/src/gpui_wgpu.rs gpui-pre-wgpu-patched/src/gpui_wgpu.rs
---- gpui-pre-wgpu-0.3.14/src/gpui_wgpu.rs
+diff -ruN gpui-pre-wgpu-0.3.16/src/gpui_wgpu.rs gpui-pre-wgpu-patched/src/gpui_wgpu.rs
+--- gpui-pre-wgpu-0.3.16/src/gpui_wgpu.rs
 +++ gpui-pre-wgpu-patched/src/gpui_wgpu.rs
 @@ -9,7 +9,12 @@
  pub use wgpu_context::*;
@@ -36,35 +36,41 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/gpui_wgpu.rs gpui-pre-wgpu-patched/src/gpui_w
  ))]
  pub use wgpu_renderer::WgpuHeadlessRenderer;
  pub use wgpu_renderer::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
-diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_atlas.rs gpui-pre-wgpu-patched/src/wgpu_atlas.rs
---- gpui-pre-wgpu-0.3.14/src/wgpu_atlas.rs
+diff -ruN gpui-pre-wgpu-0.3.16/src/wgpu_atlas.rs gpui-pre-wgpu-patched/src/wgpu_atlas.rs
+--- gpui-pre-wgpu-0.3.16/src/wgpu_atlas.rs
 +++ gpui-pre-wgpu-patched/src/wgpu_atlas.rs
-@@ -1,12 +1,20 @@
- // Modified for gpui-pre (snapshot of zed@f126950): adapt device queues and sRGB detection to wgpu 30.0.1.
+@@ -1,18 +1,23 @@
+ // Modified for gpui-pre (snapshot of zed@344bcda): adapt device queues and sRGB detection to wgpu 30.0.1.
 +// Modified for gpui-pre-mobile: external textures drawn in place of an image's tile.
  use anyhow::{Context as _, Result};
- use etagere::{BucketedAtlasAllocator, size2};
+ use etagere::{AtlasAllocator, size2};
  use gpui::{
      AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
--    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 +    AtlasTile, Bounds, DevicePixels, ImageId, PlatformAtlas, Point, Size, TileId,
  };
+ use gpui_util::collections::FxHashMap;
  use parking_lot::Mutex;
 -use std::{borrow::Cow, ops, sync::Arc};
-+use std::{
+-#[cfg(not(target_family = "wasm"))]
+ use std::{
+-    sync::atomic::{AtomicBool, Ordering},
+-    time::Duration,
 +    borrow::Cow,
 +    ops,
 +    sync::{
 +        Arc,
 +        atomic::{AtomicU64, Ordering},
 +    },
-+};
+ };
++#[cfg(not(target_family = "wasm"))]
++use std::{sync::atomic::AtomicBool, time::Duration};
  
  use crate::WgpuContext;
  
-@@ -23,6 +31,84 @@
- 
- pub struct WgpuAtlas(Mutex<AtlasState<WgpuAtlasTextures>>);
+@@ -56,6 +61,84 @@
+     }
+ }
  
 +struct ExternalTexture {
 +    image_id: ImageId,
@@ -145,9 +151,9 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_atlas.rs gpui-pre-wgpu-patched/src/wgpu_
 +}
 +
  struct PendingUpload {
-     id: AtlasTextureId,
      bounds: Bounds<DevicePixels>,
-@@ -81,6 +167,9 @@
+     data: Vec<u8>,
+@@ -227,6 +310,9 @@
      /// replays a paint from before the image was dropped, so callers must skip
      /// those sprites rather than assume the texture exists.
      pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
@@ -157,7 +163,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_atlas.rs gpui-pre-wgpu-patched/src/wgpu_
          let lock = self.0.lock();
          let texture = lock.backend.storage.get(id)?;
          Some(WgpuTextureInfo {
-@@ -101,6 +190,8 @@
+@@ -248,6 +334,8 @@
      /// Handles device lost by clearing all textures and cached tiles.
      /// The atlas will lazily recreate textures as needed on subsequent frames.
      pub fn handle_device_lost(&self, context: &WgpuContext) {
@@ -166,7 +172,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_atlas.rs gpui-pre-wgpu-patched/src/wgpu_
          self.0.lock().clear(|textures| {
              textures.device = context.device.clone();
              textures.queue = context.queue.clone();
-@@ -117,6 +208,9 @@
+@@ -270,6 +358,9 @@
          key: AtlasKey,
          build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
      ) -> Result<Option<AtlasTile>> {
@@ -176,7 +182,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_atlas.rs gpui-pre-wgpu-patched/src/wgpu_
          self.0.lock().get_or_insert_with(key, build)
      }
  
-@@ -548,6 +642,69 @@
+@@ -814,6 +905,69 @@
          Ok(())
      }
  
@@ -246,11 +252,11 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_atlas.rs gpui-pre-wgpu-patched/src/wgpu_
      #[test]
      fn swizzle_upload_data_preserves_bgra_uploads() {
          let input = vec![0x10, 0x20, 0x30, 0x40];
-diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_context.rs gpui-pre-wgpu-patched/src/wgpu_context.rs
---- gpui-pre-wgpu-0.3.14/src/wgpu_context.rs
+diff -ruN gpui-pre-wgpu-0.3.16/src/wgpu_context.rs gpui-pre-wgpu-patched/src/wgpu_context.rs
+--- gpui-pre-wgpu-0.3.16/src/wgpu_context.rs
 +++ gpui-pre-wgpu-patched/src/wgpu_context.rs
 @@ -1,4 +1,5 @@
- // Modified for gpui-pre (snapshot of zed@f126950): adapt device queues and sRGB detection to wgpu 30.0.1.
+ // Modified for gpui-pre (snapshot of zed@344bcda): adapt device queues and sRGB detection to wgpu 30.0.1.
 +// Modified for gpui-mobile and gpui-media: DMA-BUF import on Linux, `window_context()`.
  #[cfg(not(target_family = "wasm"))]
  use crate::{WgpuRenderer, WgpuSurfaceConfig};
@@ -353,10 +359,10 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_context.rs gpui-pre-wgpu-patched/src/wgp
      ))]
      /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
      /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
-@@ -443,6 +481,14 @@
-             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
- 
-         let mut required_features = wgpu::Features::empty();
+@@ -449,6 +487,14 @@
+             required_features |= adapter.features()
+                 & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
+         }
 +        // Video frames decoded by VA-API arrive as DMA-BUFs, 10-bit ones as
 +        // 16-bit planes (gpui-media).
 +        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -482,10 +488,10 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_context.rs gpui-pre-wgpu-patched/src/wgp
      #[cfg(not(target_family = "wasm"))]
      pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
          wgpu::Instance::new(wgpu::InstanceDescriptor {
-diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wgpu_renderer.rs
---- gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
+diff -ruN gpui-pre-wgpu-0.3.16/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wgpu_renderer.rs
+--- gpui-pre-wgpu-0.3.16/src/wgpu_renderer.rs
 +++ gpui-pre-wgpu-patched/src/wgpu_renderer.rs
-@@ -226,7 +226,12 @@
+@@ -229,7 +229,12 @@
      /// Read by the headless renderer to create its render target.
      #[cfg(all(
          not(target_family = "wasm"),
@@ -499,7 +505,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
      ))]
      target_format: wgpu::TextureFormat,
      max_texture_size: u32,
-@@ -1295,7 +1300,12 @@
+@@ -1303,7 +1308,12 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
@@ -513,7 +519,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
              ))]
              target_format,
              max_texture_size,
-@@ -2250,7 +2260,12 @@
+@@ -2269,7 +2279,12 @@
  
  #[cfg(all(
      not(target_family = "wasm"),
@@ -527,7 +533,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
  ))]
  struct HeadlessRenderTarget {
      texture: wgpu::Texture,
-@@ -2259,7 +2274,12 @@
+@@ -2278,7 +2293,12 @@
  
  #[cfg(all(
      not(target_family = "wasm"),
@@ -541,7 +547,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
  ))]
  impl HeadlessRenderTarget {
      fn size(&self) -> Size<DevicePixels> {
-@@ -2272,7 +2292,12 @@
+@@ -2291,7 +2311,12 @@
  
  #[cfg(all(
      not(target_family = "wasm"),
@@ -555,7 +561,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
  ))]
  pub struct WgpuHeadlessRenderer {
      context: WgpuContext,
-@@ -2283,11 +2308,71 @@
+@@ -2515,11 +2540,71 @@
  
  #[cfg(all(
      not(target_family = "wasm"),
@@ -589,7 +595,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
 +        scene: &Scene,
 +        size: Size<DevicePixels>,
 +    ) -> anyhow::Result<image::RgbaImage> {
-+        self.render(scene, size)?;
++        self.render(scene, size, false)?;
 +        self.read_image()
 +    }
 +
@@ -628,7 +634,7 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
          // The device may be shared with earlier renderers; observe only errors raised from
          // here on, including any while this renderer builds its pipelines.
          let observed_error_generation = context.errors().current_generation();
-@@ -2299,12 +2384,12 @@
+@@ -2533,14 +2618,14 @@
              wgpu::CompositeAlphaMode::Opaque,
          );
  
@@ -638,12 +644,14 @@ diff -ruN gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs gpui-pre-wgpu-patched/src/wg
              core,
              render_target: None,
              observed_error_generation,
+             #[cfg(feature = "bench-support")]
+             gpu_frame_profiler,
 -        })
 +        }
      }
  
      fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
-@@ -2701,6 +2786,46 @@
+@@ -3056,6 +3141,46 @@
          Ok(())
      }
  

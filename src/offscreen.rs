@@ -58,12 +58,15 @@ pub struct OffscreenWindow<V> {
 impl<V: Render + 'static> OffscreenWindow<V> {
     /// Opens a window of `size` logical pixels drawn at `scale_factor` device
     /// pixels per logical pixel, with `build` creating its root view.
-    pub fn open(
+    ///
+    /// GPUI opens windows from a task, so this waits for the window to open; no
+    /// other window may open on the main thread between this call and then.
+    pub async fn open(
         size: Size<Pixels>,
         scale_factor: f32,
         appearance: WindowAppearance,
-        cx: &mut App,
-        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+        cx: &mut AsyncApp,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Result<Self> {
         let renderer = renderer()?;
         let sprite_atlas = renderer.borrow().sprite_atlas();
@@ -89,13 +92,13 @@ impl<V: Render + 'static> OffscreenWindow<V> {
             show: false,
             ..Default::default()
         };
-        let handle = cx.open_window(options, build);
+        let handle = cx.update(|cx| cx.open_window(options, build)).await;
         // `open_window` takes it on success; clear it if the platform never got that far.
         PENDING.with(|pending| pending.borrow_mut().take());
         Ok(Self {
             handle: handle?,
             state,
-            close_on_drop: Some(cx.to_async()),
+            close_on_drop: Some(cx.clone()),
         })
     }
 
