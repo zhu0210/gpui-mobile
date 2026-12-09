@@ -59,6 +59,8 @@ struct CosmicTextSystemState {
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+    /// Families the system font answers for when they don't load ([`CosmicTextSystem::with_last_resorts`]).
+    last_resorts: &'static [&'static str],
 }
 
 struct LoadedFont {
@@ -141,7 +143,22 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            last_resorts: &[],
         }))
+    }
+
+    /// Lets the system font (or, without it, any font that loads) answer for `families` when
+    /// they don't load.
+    ///
+    /// GPUI's `TextSystem::resolve_font` panics when neither the family asked for nor any of
+    /// its fallback stack loads, and that stack names only desktop families. On a system that
+    /// has none of them (Android has Roboto), the first lookup of a missing family, such as
+    /// gpui-kit's probe for its monospace font at start-up, would abort the app. Naming the
+    /// stack's last families here keeps that from happening; any other missing family still
+    /// fails, which is how a caller tells installed from not.
+    pub fn with_last_resorts(self, families: &'static [&'static str]) -> Self {
+        self.0.write().last_resorts = families;
+        self
     }
 
     pub fn new_without_system_fonts(system_font_fallback: &str) -> Self {
@@ -160,6 +177,7 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
+            last_resorts: &[],
         }))
     }
 }
@@ -197,8 +215,11 @@ impl PlatformTextSystem for CosmicTextSystem {
         let candidates = if let Some(font_ids) = state.font_ids_by_family_cache.get(&key) {
             font_ids.as_slice()
         } else {
-            let font_ids =
-                state.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+            let font_ids = state.load_family_or_last_resort(
+                &font.family,
+                &font.features,
+                font.fallbacks.as_ref(),
+            )?;
             state.font_ids_by_family_cache.insert(key.clone(), font_ids);
             state.font_ids_by_family_cache[&key].as_ref()
         };
@@ -333,6 +354,40 @@ impl CosmicTextSystemState {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
         }
         Ok(())
+    }
+
+    /// [`Self::load_family`], with the system font standing in for a last resort that has no
+    /// usable face, and the first family that loads standing in when the system font has none.
+    fn load_family_or_last_resort(
+        &mut self,
+        name: &str,
+        features: &FontFeatures,
+        fallbacks: Option<&FontFallbacks>,
+    ) -> Result<SmallVec<[FontId; 4]>> {
+        let failed = match self.load_family(name, features, fallbacks) {
+            std::result::Result::Ok(font_ids) if !font_ids.is_empty() => return Ok(font_ids),
+            failed => failed,
+        };
+        if !self.last_resorts.contains(&name) {
+            return failed;
+        }
+        let installed = self
+            .font_system
+            .db()
+            .faces()
+            .filter_map(|face| face.families.first().map(|family| family.0.clone()))
+            .unique()
+            .collect_vec();
+        let system = self.system_font_fallback.clone();
+        for family in std::iter::once(system).chain(installed) {
+            if let std::result::Result::Ok(font_ids) = self.load_family(&family, features, None)
+                && !font_ids.is_empty()
+            {
+                log::warn!("font family '{name}' is not installed; '{family}' stands in");
+                return Ok(font_ids);
+            }
+        }
+        failed
     }
 
     #[profiling::function]
