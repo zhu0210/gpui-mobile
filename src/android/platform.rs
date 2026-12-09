@@ -444,7 +444,11 @@ impl AndroidPlatform {
             AndroidDispatcher::new()
         };
 
-        let text_system = Arc::new(CosmicTextSystem::new("Roboto"));
+        // GPUI falls back to these when a family is missing, and panics when none loads; no
+        // Android has them, so Roboto (or whatever loads) answers for them.
+        let text_system = Arc::new(
+            CosmicTextSystem::new("Roboto").with_last_resorts(&["Helvetica", "Arial"]),
+        );
 
         // Load Android system fonts so GPUI's fallback chain can resolve.
         // GPUI tries ".SystemUIFont" → ".ZedMono" → … → "Noto Sans" → "DejaVu Sans" → "Arial".
