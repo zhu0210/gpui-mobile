@@ -265,6 +265,17 @@ pub type KeyCallback = Box<dyn FnMut(AndroidKeyEvent) + Send + 'static>;
 pub(super) static LAST_KEY_CONSUMED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// What GPUI's answer to a key (`propagate`: no handler stopped it) means here:
+/// whether the key is the app's, so the Activity doesn't act on it, and whether
+/// to send the app to the background. Back no handler stopped is the app's too:
+/// on its key-down the task moves to the back, as Android does on a root
+/// screen. The Activity's own answer would finish it, which ends the process.
+fn key_answer(key_code: i32, action: i32, propagate: bool) -> (bool, bool) {
+    let back = key_code == crate::android::keyboard::AKEYCODE_BACK;
+    let to_back = back && propagate && action == crate::android::keyboard::AKEY_EVENT_ACTION_DOWN;
+    (!propagate || back, to_back)
+}
+
 /// Called when the window is resized.
 pub type ResizeCallback = Box<dyn FnMut(Size<DevicePixels>, f32) + Send + 'static>;
 
@@ -1998,13 +2009,13 @@ impl PlatformWindow for AndroidPlatformWindow {
 
                 let result = cb.lock()(event);
 
-                // Back reaches GPUI as Escape. When nothing handles it (no screen to
-                // go back to), do what Android does on a root screen: move the task
-                // to the background. Finishing the Activity would end the process.
-                if key_event.key_code == crate::android::keyboard::AKEYCODE_BACK
-                    && key_event.action == AKEY_EVENT_ACTION_DOWN
-                    && result.propagate
-                {
+                // Back reaches GPUI as Escape: the app steps back with it, and when
+                // nothing handles it (no screen to go back to) the app goes to the
+                // background. Either way the Activity is told it was handled.
+                let (consumed, to_back) =
+                    key_answer(key_event.key_code, key_event.action, result.propagate);
+                LAST_KEY_CONSUMED.store(consumed, std::sync::atomic::Ordering::Release);
+                if to_back {
                     super::jni::move_task_to_back();
                 }
             });
@@ -2539,6 +2550,20 @@ mod tests {
         let pts = received.lock();
         assert_eq!(pts.len(), 1);
         assert_eq!(pts[0].id, 1);
+    }
+
+    #[test]
+    fn back_is_the_apps_whatever_gpui_answers() {
+        use crate::android::keyboard::{AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP};
+        // A screen stepped back: the app's, and it stays in front.
+        assert_eq!(key_answer(AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, false), (true, false));
+        // Nothing to step back from: still the app's (the Activity would finish
+        // it), and it goes to the background, once, on the key-down.
+        assert_eq!(key_answer(AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, true), (true, true));
+        assert_eq!(key_answer(AKEYCODE_BACK, AKEY_EVENT_ACTION_UP, true), (true, false));
+        // Other keys are the app's only when a handler stopped them.
+        assert_eq!(key_answer(66, AKEY_EVENT_ACTION_DOWN, false), (true, false));
+        assert_eq!(key_answer(66, AKEY_EVENT_ACTION_DOWN, true), (false, false));
     }
 
     #[test]

@@ -94,9 +94,11 @@ static BACK_DOWN_CONSUMED: AtomicBool = AtomicBool::new(false);
 /// Who answers a key event: GPUI or the Activity.
 ///
 /// Every key stays with GPUI except Back when nothing in the app consumed it:
-/// that one falls through so the Activity leaves the app as Android expects.
-/// The Activity only acts when it sees both halves of the press, so the key-up
-/// follows what happened to its key-down.
+/// that one would fall through to the Activity, which finishes (and so ends the
+/// process). The window's key bridge counts every Back as consumed and sends
+/// the app to the background itself when nothing took it (`window::key_answer`),
+/// so today none does. The Activity only acts when it sees both halves of the
+/// press, so the key-up follows what happened to its key-down.
 fn key_falls_through_to_activity(key_code: i32, is_down: bool, consumed_by_gpui: bool) -> bool {
     if key_code != super::keyboard::AKEYCODE_BACK {
         return false;
