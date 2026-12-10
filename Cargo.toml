@@ -124,7 +124,7 @@ android_logger = "0.15"
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
 
 # TalkBack: exposes GPUI's AccessKit tree (accesskit 0.25, as gpui-pre).
-accesskit_android = "0.9" # 0.10 moves to jni 0.22's API, which accessibility.rs is not ported to yet
+accesskit_android = "0.7.5" # gpui-fast is on accesskit 0.24, and 0.7.5 is the last release on it
 
 # rustc-hash is required by the PlatformKeyboardMapper trait signature
 rustc-hash = "2"
