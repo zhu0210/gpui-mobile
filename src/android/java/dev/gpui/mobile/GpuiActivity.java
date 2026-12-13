@@ -92,12 +92,16 @@ public class GpuiActivity extends GpuiInputActivity {
     }
 
     /**
-     * Intercept key events to handle volume and media buttons.
+     * Key events the native side left unhandled.
      *
-     * NativeActivity normally forwards ALL key events to the native side,
-     * which means volume keys would be consumed by the Rust event loop
-     * without actually adjusting the system volume. We intercept them here
-     * and let the system handle them instead.
+     * NativeActivity takes the window's input queue, so every key goes to
+     * the Rust event loop first and reaches this method only when the loop
+     * reports it unhandled: it does not intercept anything. The loop lets the
+     * volume keys through (`key_falls_through_to_activity` in
+     * `src/android/jni.rs`), and from here the window's default handling
+     * moves the stream chosen in onCreate (STREAM_MUSIC) and shows the volume
+     * bar. Media buttons and HEADSETHOOK stay with the loop, so they never get
+     * here while the app is in front. Every case only calls super.
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
@@ -106,8 +110,7 @@ public class GpuiActivity extends GpuiInputActivity {
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
             case KeyEvent.KEYCODE_VOLUME_MUTE:
-                // Let the system handle volume keys (adjusts STREAM_MUSIC).
-                // Don't pass to NativeActivity's native input handler.
+                // The system's volume handling (STREAM_MUSIC, the volume bar).
                 return super.dispatchKeyEvent(event);
 
             case KeyEvent.KEYCODE_MEDIA_PLAY:
@@ -117,8 +120,8 @@ public class GpuiActivity extends GpuiInputActivity {
             case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
             case KeyEvent.KEYCODE_MEDIA_STOP:
             case KeyEvent.KEYCODE_HEADSETHOOK:
-                // Route media buttons through the MediaSession.
-                // MediaButtonReceiver will dispatch to our session callback.
+                // Not reached while the app is in front (see above); the
+                // system would hand these to the active MediaSession.
                 return super.dispatchKeyEvent(event);
 
             default:
