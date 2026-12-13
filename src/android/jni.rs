@@ -93,15 +93,26 @@ static BACK_DOWN_CONSUMED: AtomicBool = AtomicBool::new(false);
 
 /// Who answers a key event: GPUI or the Activity.
 ///
-/// Every key stays with GPUI except Back when nothing in the app consumed it:
-/// that one would fall through to the Activity, which finishes (and so ends the
-/// process). The window's key bridge counts every Back as consumed and sends
+/// The volume keys always go to the Activity, both halves: GPUI has no key for
+/// them, and only an unhandled event reaches the window's own key handling,
+/// which moves the volume (the stream `setVolumeControlStream` chose) and shows
+/// the system's volume bar. A `NativeActivity` hands every key to this queue
+/// first, so a volume key reported handled here never changes the volume.
+///
+/// Every other key stays with GPUI except Back when nothing in the app consumed
+/// it: that one would fall through to the Activity, which finishes (and so ends
+/// the process). The window's key bridge counts every Back as consumed and sends
 /// the app to the background itself when nothing took it (`window::key_answer`),
 /// so today none does. The Activity only acts when it sees both halves of the
 /// press, so the key-up follows what happened to its key-down.
 fn key_falls_through_to_activity(key_code: i32, is_down: bool, consumed_by_gpui: bool) -> bool {
-    if key_code != super::keyboard::AKEYCODE_BACK {
-        return false;
+    use super::keyboard::{
+        AKEYCODE_BACK, AKEYCODE_VOLUME_DOWN, AKEYCODE_VOLUME_MUTE, AKEYCODE_VOLUME_UP,
+    };
+    match key_code {
+        AKEYCODE_VOLUME_UP | AKEYCODE_VOLUME_DOWN | AKEYCODE_VOLUME_MUTE => return true,
+        AKEYCODE_BACK => {}
+        _ => return false,
     }
     if is_down {
         BACK_DOWN_CONSUMED.store(consumed_by_gpui, Ordering::Release);
@@ -2176,6 +2187,34 @@ mod tests {
         // Every other key stays with GPUI, consumed or not.
         assert!(!key_falls_through_to_activity(66, true, false));
         assert!(!key_falls_through_to_activity(66, false, false));
+
+        // A volume key pressed while Back is held leaves Back's key-up to
+        // follow its own key-down. (Here, not in the volume keys' test: both
+        // would share the Back press's state if run at once.)
+        let volume_up = super::super::keyboard::AKEYCODE_VOLUME_UP;
+        assert!(!key_falls_through_to_activity(back, true, true));
+        assert!(key_falls_through_to_activity(volume_up, true, false));
+        assert!(key_falls_through_to_activity(volume_up, false, false));
+        assert!(!key_falls_through_to_activity(back, false, false));
+    }
+
+    #[test]
+    fn volume_keys_always_fall_through() {
+        use super::super::keyboard::{
+            AKEYCODE_VOLUME_DOWN, AKEYCODE_VOLUME_MUTE, AKEYCODE_VOLUME_UP,
+        };
+
+        // Both halves go to the Activity, whatever GPUI said of them.
+        for key in [
+            AKEYCODE_VOLUME_UP,
+            AKEYCODE_VOLUME_DOWN,
+            AKEYCODE_VOLUME_MUTE,
+        ] {
+            for consumed in [false, true] {
+                assert!(key_falls_through_to_activity(key, true, consumed));
+                assert!(key_falls_through_to_activity(key, false, consumed));
+            }
+        }
     }
 
     #[test]
