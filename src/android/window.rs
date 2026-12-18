@@ -188,43 +188,45 @@ fn load_set_frame_rate_with_change_strategy() -> Option<SetFrameRateWithChangeSt
     })
 }
 
-/// The device's Android API level.
-///
-/// Deliberately *not* `ndk_sys::android_get_device_api_level()`: that symbol only entered
-/// libc in Android 10 (API 29), and Rust has no equivalent of the NDK C headers'
-/// `__INTRODUCED_IN` guards, so building against a lower platform still emits a **strong**
-/// undefined reference instead of falling back to the inline implementation. The result is
-/// that the whole `.so` fails to `dlopen` on anything below API 29 (reproduced on an
-/// OPPO R11s running Android 8.1) — the very devices the downgrade path below exists for.
-///
-/// Reading `ro.build.version.sdk` is available since API 1 and needs no new symbol.
-fn device_api_level() -> i32 {
-    static LEVEL: OnceLock<i32> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
-        let len = unsafe {
-            libc::__system_property_get(
-                b"ro.build.version.sdk\0".as_ptr().cast(),
-                value.as_mut_ptr().cast(),
-            )
-        };
-        if len <= 0 {
-            // Unreadable: report the lowest level so we skip the high-refresh request
-            // rather than wrongly assume support.
-            return 0;
+// `android_get_device_api_level` only exists in libc from API 29. A direct
+// call is a load-time (strong) link, so `dlopen` fails on API < 29 with
+// `cannot locate symbol "android_get_device_api_level"`. Resolve it with
+// `dlsym` instead; when it is missing the device is older than API 29, which
+// has no frame-rate API either, so report 0 (every branch then skips).
+pub(super) fn device_api_level() -> std::ffi::c_int {
+    static API_LEVEL: OnceLock<std::ffi::c_int> = OnceLock::new();
+    *API_LEVEL.get_or_init(|| {
+        let symbol = load_libandroid_symbol(b"android_get_device_api_level\0");
+        if symbol.is_null() {
+            0
+        } else {
+            let get_api_level = unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> std::ffi::c_int>(
+                    symbol,
+                )
+            };
+            unsafe { get_api_level() }
         }
-        std::str::from_utf8(&value[..len as usize])
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0)
     })
 }
 
-/// Request 120 Hz refresh rate from the native window when the platform exposes the API.
+/// Request the display's native max refresh rate from the native window when
+/// the platform exposes the API, and seed the frame pacer with the active rate.
 ///
 /// The NDK entry points are resolved with `dlsym` so this library still loads
 /// on pre-API-30/31 devices where the symbols do not exist.
 fn request_high_frame_rate(window: &NativeWindow) {
+    let target_hz = match super::jni::query_display_refresh_rates() {
+        Some((active_hz, max_hz)) if max_hz.is_finite() && max_hz > 0.0 => {
+            super::frame_source::set_refresh_rate_hz(active_hz);
+            log::info!(
+                "Display refresh rate: active={active_hz:.2} Hz, max_supported={max_hz:.2} Hz"
+            );
+            max_hz
+        }
+        _ => FALLBACK_HIGH_FRAME_RATE,
+    };
+
     let api_level = device_api_level();
     let native_window = window.ptr().as_ptr();
 
@@ -1571,9 +1573,6 @@ pub struct AndroidPlatformWindow {
     ime_input_callback:
         Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
     title: String,
-    /// AccessKit's Android adapter, once `a11y_init` has attached it to the
-    /// activity's content view (see `a11y.rs`).
-    a11y: RefCell<Option<accesskit_android::InjectingAdapter>>,
 }
 
 impl AndroidPlatformWindow {
@@ -1585,7 +1584,6 @@ impl AndroidPlatformWindow {
             input_handler: Rc::new(RefCell::new(None)),
             ime_input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
             title: String::new(),
-            a11y: RefCell::new(None),
         }
     }
 
@@ -1710,23 +1708,6 @@ impl PlatformWindow for AndroidPlatformWindow {
         self.input_handler.borrow_mut().take()
     }
 
-    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        // Drop the old adapter first: its drop (uninstalling the delegate) and
-        // the new adapter's install are both posted to the UI thread, in this
-        // order. A new adapter finding the old delegate still on the view panics.
-        drop(self.a11y.borrow_mut().take());
-        self.a11y_record_root_size();
-        *self.a11y.borrow_mut() = super::a11y::install(callbacks);
-    }
-
-    fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
-        self.a11y_record_root_size();
-        if let Some(adapter) = self.a11y.borrow_mut().as_mut() {
-            // The root node needs the window's bounds (see `with_root_bounds`).
-            adapter.update_if_active(|| super::a11y::with_root_bounds(tree_update));
-        }
-    }
-
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         match change {
             gpui::TextInputStateChange::FocusGained => {
@@ -1741,12 +1722,14 @@ impl PlatformWindow for AndroidPlatformWindow {
         let handlers =
             super::accessibility::Handlers::new(callbacks, self.window.host.get().copied());
         *self.window.a11y.lock().expect("poisoned") = Some(handlers.clone());
+        self.a11y_record_root_size();
         super::accessibility::init(&handlers);
     }
 
     fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
         if let Some(handlers) = self.window.a11y.lock().expect("poisoned").clone() {
-            super::accessibility::update(&handlers, tree_update);
+            self.a11y_record_root_size();
+            super::accessibility::update(&handlers, super::a11y::with_root_bounds(tree_update));
         }
     }
 
@@ -1855,7 +1838,8 @@ impl PlatformWindow for AndroidPlatformWindow {
             cb(RequestFrameOptions {
                 require_presentation: false,
                 force_render: text_dirty || surface_new,
-                ..Default::default()
+                signal_at,
+                signal_source,
             });
         });
     }

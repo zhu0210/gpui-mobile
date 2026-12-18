@@ -149,6 +149,7 @@ pub fn size<T>(width: T, height: T) -> Size<T> {
 
 // ── sub-modules ──────────────────────────────────────────────────────────────
 
+mod a11y;
 mod accessibility;
 mod accesskit_adapter;
 pub mod dispatcher;

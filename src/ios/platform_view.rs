@@ -91,9 +91,9 @@ impl IosPlatformView {
             let frame = ObjcCGRect::from(*bounds);
             let none = std::ptr::null_mut();
 
-            let view: *mut AnyObject = match view_type {
+            let (view, content_layer) = match view_type {
                 "video_player" => Self::create_video_player_view(frame, params)?,
-                "webview" => Self::create_webview_view(frame, params)?,
+                "webview" => (Self::create_webview_view(frame, params)?, none),
                 "camera_preview" => Self::create_camera_preview_view(frame, params)?,
                 _ => (Self::create_generic_view(frame)?, none),
             };
@@ -132,13 +132,14 @@ impl IosPlatformView {
         Ok(view)
     }
 
-    /// Create a UIView with an AVPlayerLayer for video playback.
+    /// Create a UIView with an AVPlayerLayer for video playback; returns the
+    /// view and the layer (null without a known `player_id`).
     #[cfg(target_os = "ios")]
     #[cfg_attr(not(feature = "video_player"), allow(unused_variables))]
     unsafe fn create_video_player_view(
         frame: ObjcCGRect,
         params: &PlatformViewParams,
-    ) -> Result<*mut AnyObject, String> {
+    ) -> Result<(*mut AnyObject, *mut AnyObject), String> {
         // Create a container UIView
         let uiview_class = class!(UIView);
         let view: *mut AnyObject = msg_send![uiview_class, alloc];
@@ -150,6 +151,8 @@ impl IosPlatformView {
         let black_color: *mut AnyObject = msg_send![class!(UIColor), blackColor];
         let _: () = msg_send![view, setBackgroundColor: black_color];
 
+        #[allow(unused_mut)]
+        let mut content_layer: *mut AnyObject = std::ptr::null_mut();
         // If a player_id is provided, try to get the AVPlayer and create AVPlayerLayer
         #[cfg(feature = "video_player")]
         if let Some(player_id_str) = params.creation_params.get("player_id") {
@@ -159,19 +162,18 @@ impl IosPlatformView {
                     let player_layer: *mut AnyObject =
                         msg_send![class!(AVPlayerLayer), playerLayerWithPlayer: player_ptr];
                     if !player_layer.is_null() {
-                        let local = ObjcCGRect::new(0.0, 0.0, frame.width, frame.height);
-                        let _: () = msg_send![player_layer, setFrame: local];
                         // Set video gravity to aspect fit
                         let gravity = Self::make_nsstring("AVLayerVideoGravityResizeAspect");
                         let _: () = msg_send![player_layer, setVideoGravity: gravity];
                         let view_layer: *mut AnyObject = msg_send![view, layer];
                         let _: () = msg_send![view_layer, addSublayer: player_layer];
+                        content_layer = player_layer;
                     }
                 }
             }
         }
 
-        Ok(view)
+        Ok((view, content_layer))
     }
 
     /// Create a WKWebView.
@@ -267,13 +269,11 @@ impl IosPlatformView {
                         msg_send![class!(AVCaptureVideoPreviewLayer), alloc];
                     let layer: *mut AnyObject = msg_send![layer, initWithSession: session_ptr];
                     if !layer.is_null() {
-                        let local = ObjcCGRect::new(0.0, 0.0, frame.width, frame.height);
-                        let _: () = msg_send![layer, setFrame: local];
                         let gravity = Self::make_nsstring("AVLayerVideoGravityResizeAspectFill");
                         let _: () = msg_send![layer, setVideoGravity: gravity];
-                        Self::sync_preview_orientation(layer);
                         let view_layer: *mut AnyObject = msg_send![view, layer];
                         let _: () = msg_send![view_layer, addSublayer: layer];
+                        content_layer = layer;
                         let _: () = msg_send![layer, release];
                     }
                 }
@@ -456,37 +456,35 @@ impl IosPlatformView {
             return;
         }
         unsafe {
-            let frame = ObjcCGRect::new(
-                bounds.x as f64,
-                bounds.y as f64,
-                bounds.width as f64,
-                bounds.height as f64,
-            );
-            let _: () = msg_send![view, setFrame: frame];
-            if self.view_type == "camera_preview" || self.view_type == "video_player" {
-                let local = ObjcCGRect::new(0.0, 0.0, bounds.width as f64, bounds.height as f64);
-                let view_layer: *mut AnyObject = msg_send![view, layer];
-                if !view_layer.is_null() {
-                    let sublayers: *mut AnyObject = msg_send![view_layer, sublayers];
-                    let count: usize = if sublayers.is_null() {
-                        0
-                    } else {
-                        msg_send![sublayers, count]
-                    };
-                    if count > 0 {
-                        let _: () = msg_send![class!(CATransaction), begin];
-                        let _: () = msg_send![class!(CATransaction), setDisableActions: true];
-                        for i in 0..count {
-                            let sublayer: *mut AnyObject = msg_send![sublayers, objectAtIndex: i];
-                            let _: () = msg_send![sublayer, setFrame: local];
-                            if self.view_type == "camera_preview" {
-                                Self::sync_preview_orientation(sublayer);
-                            }
-                        }
-                        let _: () = msg_send![class!(CATransaction), commit];
-                    }
-                }
+            let _: () = msg_send![view, setFrame: ObjcCGRect::from(*bounds)];
+        }
+        self.frame_content_layer(bounds);
+    }
+
+    /// Fill the view with its content layer, if it has one.
+    ///
+    /// A sublayer does not autoresize with its view on iOS, and the layer is
+    /// in the view's coordinates, so it gets the view-local rect. The
+    /// layer is not a view's backing layer, so a frame change would animate
+    /// implicitly; the transaction turns that off.
+    #[cfg(target_os = "ios")]
+    fn frame_content_layer(&self, bounds: &PlatformViewBounds) {
+        if self.content_layer.is_null() {
+            return;
+        }
+        let local = ObjcCGRect {
+            x: 0.0,
+            y: 0.0,
+            ..ObjcCGRect::from(*bounds)
+        };
+        unsafe {
+            let _: () = msg_send![class!(CATransaction), begin];
+            let _: () = msg_send![class!(CATransaction), setDisableActions: true];
+            let _: () = msg_send![self.content_layer, setFrame: local];
+            if self.view_type == "camera_preview" {
+                Self::sync_preview_orientation(self.content_layer);
             }
+            let _: () = msg_send![class!(CATransaction), commit];
         }
     }
 }
@@ -602,6 +600,8 @@ impl PlatformViewFactory for IosPlatformViewFactory {
                 view.show_as_overlay(params.bounds.x as f64, params.bounds.y as f64)?;
             } else if self.view_type == "camera_preview" {
                 view.attach_above()?;
+            } else {
+                view.insert_into_window()?;
             }
             Ok(Box::new(view))
         }
@@ -614,6 +614,22 @@ impl PlatformViewFactory for IosPlatformViewFactory {
 
     fn view_type(&self) -> &str {
         &self.view_type
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // libtest runs each test on a spawned thread, never the main one.
+    #[test]
+    fn factory_refuses_to_create_off_the_main_thread() {
+        let factory = IosPlatformViewFactory::new("generic");
+        let error = factory
+            .create(&PlatformViewParams::default())
+            .err()
+            .expect("creation off the main thread must fail");
+        assert!(error.contains("main thread"), "{error}");
     }
 }
 

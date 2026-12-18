@@ -221,7 +221,11 @@ public class GpuiPlatformView {
             Log.w(TAG, "Invalid player_id in creation params");
         }
 
-        return GpuiVideoPlayer.createVideoSurface(activity, playerId);
+        // GpuiVideoPlayer ships with the video_player package's java folder, which
+        // an app may leave out, so it is looked up by name instead of referenced at
+        // compile time.
+        return createPackageView(activity, "GpuiVideoPlayer", "createVideoSurface",
+                playerId, "video_player");
     }
 
     /**

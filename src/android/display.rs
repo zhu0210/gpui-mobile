@@ -230,9 +230,7 @@ impl PlatformDisplay for AndroidDisplay {
     }
 
     fn refresh_interval(&self) -> Option<std::time::Duration> {
-        // Android frame pacing is driven by Choreographer, not a queried refresh
-        // interval; report unknown and let the caller fall back to its default.
-        None
+        Some(super::frame_source::refresh_interval())
     }
 
     fn uuid(&self) -> Result<uuid::Uuid> {

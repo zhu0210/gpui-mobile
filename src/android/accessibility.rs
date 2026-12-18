@@ -86,7 +86,7 @@ impl Handlers {
 
 impl ActivationHandler for Handlers {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
-        (self.0.lock().expect("poisoned").activation)()
+        (self.0.lock().expect("poisoned").activation)().map(super::a11y::with_root_bounds)
     }
 }
 
