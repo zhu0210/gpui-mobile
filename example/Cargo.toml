@@ -17,10 +17,10 @@ path = "src/main.rs"
 [dependencies]
 # Pin the mobile facade support without requiring a published crate. The fork's
 # `mobile-gpui-0.3.0` branch is longbridge/gpui-kit main plus fixes not yet upstream.
-gpui-kit = { git = "https://github.com/zhu0210/gpui-kit", rev = "a28a18df0543fc53a53a33d6100aa5224f022a36", default-features = false, features = ["gpui-pre", "component"] }
+gpui-kit = { git = "https://github.com/zhu0210/gpui-kit", rev = "fbff7a634646dea1d58eac341419587e8a750712", default-features = false, features = ["gpui-pre", "component"] }
 gpui-mobile = { path = "..", version = "0.1.0" }
 gpui = { version = "=0.3.0", default-features = false }
-reqwest_client = { package = "gpui-kit-native-http", git = "https://github.com/zhu0210/gpui-kit", rev = "a28a18df0543fc53a53a33d6100aa5224f022a36" }
+reqwest_client = { package = "gpui-kit-native-http", git = "https://github.com/zhu0210/gpui-kit", rev = "fbff7a634646dea1d58eac341419587e8a750712" }
 reqwest = { version = "0.12.15", default-features = false, features = ["rustls-tls"] }
 log = "0.4"
 
