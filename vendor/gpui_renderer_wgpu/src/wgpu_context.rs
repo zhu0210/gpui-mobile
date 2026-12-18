@@ -486,13 +486,11 @@ impl WgpuContext {
             required_features |= adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
         }
-        // Video frames decoded by VA-API arrive as DMA-BUFs, 10-bit ones as
-        // 16-bit planes (gpui-media).
+        // wgpu 31 enables available Vulkan DMA-BUF extensions automatically.
+        // P010 video frames also need normalized 16-bit texture formats.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
-            required_features |= adapter.features()
-                & (wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
-                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+            required_features |= adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         }
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;

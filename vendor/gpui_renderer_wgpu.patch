@@ -457,22 +457,20 @@ diff -ruN gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs gpui_renderer_wgpu-patche
      ))]
      /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
      /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
-@@ -448,6 +486,14 @@
+@@ -448,6 +486,12 @@
              required_features |= adapter.features()
                  & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
          }
-+        // Video frames decoded by VA-API arrive as DMA-BUFs, 10-bit ones as
-+        // 16-bit planes (gpui-media).
++        // wgpu 31 enables available Vulkan DMA-BUF extensions automatically.
++        // P010 video frames also need normalized 16-bit texture formats.
 +        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 +        {
-+            required_features |= adapter.features()
-+                & (wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
-+                    | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
++            required_features |= adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
 +        }
          if dual_source_blending {
              required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
          } else {
-@@ -467,6 +513,25 @@
+@@ -467,6 +511,25 @@
              .using_resolution(adapter.limits())
              .using_alignment(adapter.limits());
  
@@ -498,7 +496,7 @@ diff -ruN gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs gpui_renderer_wgpu-patche
          let (device, queue) = adapter
              .request_device(&wgpu::DeviceDescriptor {
                  label: Some("gpui_device"),
-@@ -488,6 +553,88 @@
+@@ -488,6 +551,88 @@
          ))
      }
  
