@@ -1,12 +1,11 @@
 [package]
-name = "gpui-pre-mobile"
+name = "gpui-mobile"
 version = "0.1.0"
 edition = "2021"
 authors = ["Balamurali Pandranki <balamurali@live.com>"]
 license = "GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0"
 description = "Mobile platform support for GPUI — iOS (wgpu/Metal) and Android (wgpu/Vulkan)"
-repository = "https://github.com/longbridge/gpui-mobile"
-homepage = "https://github.com/longbridge/gpui-mobile"
+repository = "https://github.com/zhu0210/gpui-mobile"
 keywords = ["gui", "mobile", "ios", "android", "gpui"]
 categories = ["gui", "os"]
 readme = "README.md"
@@ -49,7 +48,7 @@ deeplink = []
 microphone = []
 media_session = []
 # Render GPUI windows into images (`gpui_mobile::offscreen`). Needs the vendored
-# `gpui-pre-wgpu` (see `[patch.crates-io]`), which exposes its headless renderer.
+# `gpui_renderer_wgpu` (see `[patch.crates-io]`), which exposes its headless renderer.
 offscreen = ["gpui_wgpu/offscreen", "dep:image"]
 
 [lib]
@@ -64,11 +63,11 @@ log          = { version = "0.4", features = ["kv_unstable_serde", "serde"] }
 parking_lot  = "0.12"
 futures      = "0.3"
 raw-window-handle = "0.6"
-# Same major version as `gpui-pre-wgpu`, whose `RgbaImage` `offscreen` returns.
+# Same major version as `gpui_renderer_wgpu`, whose `RgbaImage` `offscreen` returns.
 image        = { version = "0.25", default-features = false, optional = true }
 
 # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
-gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false }
+gpui = { version = "=0.3.0", default-features = false }
 
 # ── iOS ──────────────────────────────────────────────────────────────────────
 
@@ -91,13 +90,13 @@ block2              = "0.6"
 libc = "0.2.191"
 
 # wgpu renderer (Metal backend on iOS/Android)
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16", features = ["font-kit"] }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0", features = ["font-kit"] }
 
 # Text / font stack
 pathfinder_geometry = "0.5"
 smallvec            = { version = "1.6", features = ["union", "const_new"] }
 
-# font-kit (same registry package as gpui-pre-wgpu)
+# font-kit (same registry package as gpui_renderer_wgpu)
 font-kit = { package = "zed-font-kit", version = "0.14.1-zed" }
 
 # ── Android ──────────────────────────────────────────────────────────────────
@@ -121,7 +120,7 @@ android_logger = "0.15"
 
 # wgpu renderer (Vulkan backend on Android)
 # Android uses Cosmic Text and system fonts; font-kit pulls in desktop Fontconfig.
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 
 # The adapter in src/android/accesskit_adapter.rs uses jni 0.21 and GPUI's AccessKit 0.24.
 accesskit_android = "=0.7.5"
@@ -133,7 +132,7 @@ uuid       = { version = "1", features = ["v5"] }
 # ── dev ──────────────────────────────────────────────────────────────────────
 
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false, features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 
 # ── profiles ─────────────────────────────────────────────────────────────────
 
@@ -147,7 +146,7 @@ strip         = true
 opt-level = 0
 debug     = true
 
-# `gpui-pre-wgpu` 0.3.16 with its headless renderer behind an `offscreen` feature
+# `gpui_renderer_wgpu` 0.3.0 with its headless renderer behind an `offscreen` feature
 # instead of `test-support` / `bench-support`, a constructor that takes the wgpu
 # instance (iOS needs Metal), and methods that release its render target and
 # clear its sprite atlas between captures, and with external textures drawn in
@@ -155,4 +154,4 @@ debug     = true
 # frames). `vendor/README.md` has the rest of the patch. Applications that
 # enable `offscreen` or use gpui-media must patch it the same way.
 [patch.crates-io]
-gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }

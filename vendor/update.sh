@@ -1,5 +1,5 @@
 #!/bin/sh
-# Re-vendors gpui-pre-wgpu at gpui-pre version $1 from the
+# Re-vendors gpui_renderer_wgpu at GPUI version $1 from the
 # cargo registry (downloaded there first if missing), applies its
 # patch and writes the patch again against the new version.
 # A hunk that no longer applies stops the script: fix it by hand in
@@ -8,7 +8,7 @@ set -eu
 version=$1
 cd "$(dirname "$0")"
 vendor=$PWD
-for crate in gpui-pre-wgpu; do
+for crate in gpui_renderer_wgpu; do
     if ! ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$crate-$version" > /dev/null 2>&1; then
         # The repository itself can't resolve until the crate is re-vendored, so fetch it alone.
         fetch=$(mktemp -d)

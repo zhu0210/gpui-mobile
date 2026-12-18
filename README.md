@@ -15,25 +15,21 @@ Implements the `gpui::Platform` trait for mobile targets, following the same arc
 
 **Highlights:** GPU-accelerated rendering, touch input with momentum scrolling, keyboard support, safe area insets, dark mode, and emoji rendering.
 
-## GPUI pre-release dependencies
+## GPUI dependencies
 
-This fork publishes as `gpui-pre-mobile` and uses the crates.io GPUI snapshots
-from GPUI Kit. Version `0.1.0` targets `gpui-pre` and `gpui-pre-wgpu` **0.3.4**.
-Both are pinned together so the platform, renderer, and application share the
-same GPUI types. No Zed Git checkout or consumer Cargo patches are needed.
+This branch uses the official GPUI 0.3.0 release and the matching wgpu
+renderer. Use the same renderer patch in your application for offscreen
+rendering and video.
 
 ```toml
 [dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.4", default-features = false }
-gpui-mobile = { package = "gpui-pre-mobile", version = "0.1.0" }
+gpui = { version = "=0.3.0", default-features = false }
+gpui-mobile = { git = "https://github.com/zhu0210/gpui-mobile", branch = "gpui-0.3.0" }
 ```
 
 The Rust library name remains `gpui_mobile`, including its native library
 filenames. Existing `use gpui_mobile::...` imports continue to work. Native app
 entry points and build steps are demonstrated in `example/`.
-
-This is an experimental platform release. Switching to `gpui-pre` does not
-complete mobile IME composition, accessibility, or the mobile lifecycle hooks.
 
 Custom Android hosts should extend `dev.gpui.mobile.GpuiInputActivity` instead of
 `android.app.NativeActivity` to receive multistage IME composition through a
@@ -160,17 +156,17 @@ thread's executor. The GPU device and pipelines are kept for later captures;
 once the last offscreen window closes, the render target sized to the last
 frame and the glyph and image tiles the offscreen windows uploaded are released.
 
-It needs `gpui-pre-wgpu`'s headless renderer, which upstream only builds for
+It needs `gpui_renderer_wgpu`'s headless renderer, which upstream only builds for
 tests and benchmarks and which picks a Vulkan/GL device that iOS lacks. This
-repository vendors `gpui-pre-wgpu` 0.3.16 with that renderer behind an
+repository vendors `gpui_renderer_wgpu` 0.3.0 with that renderer behind an
 `offscreen` feature, a constructor that takes the wgpu instance, and methods
 that release its render target and clear its sprite atlas
-(`vendor/gpui-pre-wgpu`). An application enabling `offscreen` must patch it the
+(`vendor/gpui_renderer_wgpu`). An application enabling `offscreen` must patch it the
 same way:
 
 ```toml
 [patch.crates-io]
-gpui-pre-wgpu = { git = "https://github.com/longbridge/gpui-mobile" }
+gpui_renderer_wgpu = { git = "https://github.com/zhu0210/gpui-mobile", branch = "gpui-0.3.0" }
 ```
 
 ## Video in the scene
@@ -180,8 +176,8 @@ GPUI scene (frames clip, round and layer like images) on Android and iOS as
 well as the desktops. On phones it uses this crate's
 `android::jni::app_visible`, `android::jni::platform`, `android::jni::with_env`,
 `ios::gpu_context` and `ios::util::nsstring`, and it draws through the
-external-texture hook of the vendored `gpui-pre-wgpu`
-(`set_external_texture`). An application using it patches `gpui-pre-wgpu` as
+external-texture hook of the vendored `gpui_renderer_wgpu`
+(`set_external_texture`). An application using it patches `gpui_renderer_wgpu` as
 above, from a gpui-mobile that carries the hook (`zhu0210/gpui-mobile`, until
 it is upstream); gpui-media's README has the lines.
 

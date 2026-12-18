@@ -1819,6 +1819,10 @@ impl PlatformAtlas for FallbackAtlas {
         self.state.lock().tiles.retain(|key, _| !predicate(key));
     }
 
+    fn take_glyphs_invalidated(&self) -> bool {
+        false
+    }
+
     fn texture_bytes(&self, _texture_id: gpui::AtlasTextureId) -> usize {
         // Tiles here hold no pixels.
         0

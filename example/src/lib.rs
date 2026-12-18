@@ -263,15 +263,13 @@ fn open_main_window(cx: &mut App) {
         .unwrap_or(initial_screen);
     log::info!("Initial screen: {:?}", initial_screen);
 
-    let window = cx.open_window(
+    let window = gpui_kit::open_window(
         WindowOptions {
             window_bounds: None,
             ..Default::default()
         },
-        |window, cx| {
-            let router = cx.new(|_| Router::with_initial_screen(initial_screen));
-            cx.new(|cx| gpui_kit::component::Root::new(router, window, cx))
-        },
+        cx,
+        move |_, cx| cx.new(|_| Router::with_initial_screen(initial_screen)),
     );
     cx.spawn(async move |_| match window.await {
         Ok(_handle) => {

@@ -7,6 +7,8 @@
 //! ## Usage
 //!
 //! ```rust,no_run
+//! use gpui::{div, IntoElement, ParentElement, Styled};
+//! use std::sync::Arc;
 //! use gpui_mobile::components::platform_view_element::platform_view_element;
 //! use gpui_mobile::platform_view::PlatformViewHandle;
 //!
